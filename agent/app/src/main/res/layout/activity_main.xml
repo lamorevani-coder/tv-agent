@@ -31,5 +31,20 @@
             android:layout_height="wrap_content" android:text="Сохранить и переподключиться" />
         <Button android:id="@+id/a11yButton" android:layout_width="wrap_content"
             android:layout_height="wrap_content" android:text="Открыть настройки Accessibility" />
+        <Button android:id="@+id/pairButton" android:layout_width="wrap_content"
+            android:layout_height="wrap_content" android:text="Сопряжение по коду" />
+        <LinearLayout android:id="@+id/pairPanel" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical"
+            android:gravity="center_horizontal" android:paddingTop="16dp"
+            android:visibility="gone">
+            <TextView android:id="@+id/pairCode" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:gravity="center"
+                android:textSize="44sp" />
+            <ImageView android:id="@+id/pairQr" android:layout_width="240dp"
+                android:layout_height="240dp" android:layout_marginTop="12dp" />
+            <TextView android:id="@+id/pairStatus" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:gravity="center"
+                android:paddingTop="12dp" android:textSize="18sp" />
+        </LinearLayout>
     </LinearLayout>
 </ScrollView>

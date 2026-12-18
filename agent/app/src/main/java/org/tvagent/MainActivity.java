@@ -11,6 +11,7 @@ import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.TextView;
 
 import org.json.JSONObject;
@@ -25,6 +26,11 @@ public class MainActivity extends Activity {
 
     private TextView statusText;
     private Button updateButton;
+    private EditText relayUrl, deviceId, deviceName, deviceToken;
+    private View pairPanel;
+    private TextView pairCode, pairStatus;
+    private ImageView pairQr;
+    private Pairing pairing;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     @Override protected void onCreate(Bundle savedInstanceState) {
@@ -32,10 +38,14 @@ public class MainActivity extends Activity {
         setContentView(R.layout.activity_main);
         statusText = findViewById(R.id.statusText);
         updateButton = findViewById(R.id.updateButton);
-        EditText relayUrl = findViewById(R.id.relayUrl);
-        EditText deviceId = findViewById(R.id.deviceId);
-        EditText deviceName = findViewById(R.id.deviceName);
-        EditText deviceToken = findViewById(R.id.deviceToken);
+        relayUrl = findViewById(R.id.relayUrl);
+        deviceId = findViewById(R.id.deviceId);
+        deviceName = findViewById(R.id.deviceName);
+        deviceToken = findViewById(R.id.deviceToken);
+        pairPanel = findViewById(R.id.pairPanel);
+        pairCode = findViewById(R.id.pairCode);
+        pairQr = findViewById(R.id.pairQr);
+        pairStatus = findViewById(R.id.pairStatus);
 
         Prefs p = Prefs.load(this);
         relayUrl.setText(p.relayUrl);
@@ -51,6 +61,7 @@ public class MainActivity extends Activity {
         });
         findViewById(R.id.a11yButton).setOnClickListener(v ->
                 startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        findViewById(R.id.pairButton).setOnClickListener(v -> startPairing());
         // The install button is the guaranteed raise path for a
         // pending update: the click starts the system installer from
         // this Activity's context, which Android never suppresses.
@@ -73,6 +84,59 @@ public class MainActivity extends Activity {
 
         startAgentService();
         refreshLoop();
+
+        // First launch of a clean build: no device token yet — greet
+        // the owner with a pairing session (code + QR panel) instead of
+        // an empty settings form they cannot fill in on a TV.
+        if (p.token == null || p.token.trim().isEmpty()) startPairing();
+    }
+
+    /** Show the pairing panel and run one pairing session. A click on
+     *  the button while a session is live restarts it (Pairing.start
+     *  cancels the previous session — one active session per process). */
+    private void startPairing() {
+        pairPanel.setVisibility(View.VISIBLE);
+        pairCode.setText("");
+        pairQr.setImageBitmap(null);
+        pairQr.setVisibility(View.GONE);
+        pairStatus.setText("Запрашиваю код сопряжения…");
+        pairing = Pairing.start(this, new Pairing.Listener() {
+            @Override public void onCode(String code, android.graphics.Bitmap qrOrNull) {
+                pairCode.setText(code);
+                if (qrOrNull != null) {
+                    pairQr.setImageBitmap(qrOrNull);
+                    pairQr.setVisibility(View.VISIBLE);
+                } else {
+                    pairQr.setVisibility(View.GONE);
+                }
+                pairStatus.setText("Ожидание подтверждения оператора…");
+            }
+
+            @Override public void onApproved(String newDeviceId, String newToken) {
+                // Persist exactly like the save button, then restart
+                // the service the same way it does.
+                Prefs.save(MainActivity.this,
+                        relayUrl.getText().toString().trim(),
+                        newDeviceId,
+                        deviceName.getText().toString().trim(),
+                        newToken);
+                deviceId.setText(newDeviceId);
+                deviceToken.setText(newToken);
+                stopService(new Intent(MainActivity.this, AgentService.class));
+                startAgentService();
+                pairStatus.setText("Подключено как " + newDeviceId);
+                ui.postDelayed(() -> pairPanel.setVisibility(View.GONE), 5000);
+            }
+
+            @Override public void onError(String message) {
+                pairStatus.setText("Ошибка сопряжения: " + message);
+            }
+        });
+    }
+
+    @Override protected void onDestroy() {
+        if (pairing != null) pairing.stop();
+        super.onDestroy();
     }
 
     @Override protected void onResume() {

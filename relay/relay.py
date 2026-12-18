@@ -81,6 +81,26 @@ def find_guest(key):
 def guest_allows(guest, device_id):
     devices = (guest or {}).get("devices") or []
     return "*" in devices or device_id in devices
+
+
+PAIRINGS_FILE = os.path.join(BASE, "pairings.json")
+PAIRING_TTL = 600
+
+
+def load_pairings():
+    try:
+        with open(PAIRINGS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_pairings(pairings):
+    tmp = PAIRINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(pairings, f, indent=1)
+    os.replace(tmp, PAIRINGS_FILE)
 PAYLOAD_FILE = os.path.join(BASE, "payload.json")
 UPDATE_DIR = os.path.join(BASE, "update")
 SHOTS_DIR = os.path.join(BASE, "shots")
@@ -283,6 +303,114 @@ class Relay:
                 return did
         return None
 
+    # ---------- pairing (agent 0.2.13+) ----------
+
+    async def pair_request_handler(self, request):
+        """An unconfigured agent announces a 6-digit pairing code and its
+        self-report. Unauthenticated by design: the code alone grants
+        nothing — an operator must approve that exact code out-of-band
+        (--approve-pairing) before any token exists."""
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        code = str(body.get("code") or "")
+        if not (code.isdigit() and len(code) == 6):
+            return web.json_response({"ok": False, "error": "bad_code"}, status=400)
+        pairings = load_pairings()
+        pairings[code] = {"capabilities": body.get("capabilities") or {},
+                          "created_at": time.time(), "status": "pending",
+                          "device_id": None, "token": None, "delivered": False}
+        save_pairings(pairings)
+        return web.json_response({"ok": True, "expires_in": PAIRING_TTL})
+
+    async def approve_pairing_handler(self, request):
+        """Operator approval, in-process (master key only — the middleware
+        enforces it). Mutates the live registry: the --approve-pairing CLI
+        edits the file from another process and a running relay would not
+        see (and could overwrite) the change, so with a live server this
+        endpoint is the approval path."""
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        code = str(body.get("code") or "")
+        device_id = str(body.get("device_id") or "")
+        if not device_id:
+            return web.json_response({"ok": False, "error": "device_id_required"}, status=400)
+        pairings = load_pairings()
+        rec = pairings.get(code)
+        if rec is None or rec.get("status") != "pending" \
+                or time.time() - rec.get("created_at", 0) > PAIRING_TTL:
+            return web.json_response({"ok": False, "error": "no_pending_pairing"}, status=404)
+        existing = self.registry.get(device_id) or {}
+        tok = secrets.token_urlsafe(24)
+        self.registry[device_id] = {
+            "name": body.get("name") or existing.get("name") or device_id,
+            "model": (rec.get("capabilities") or {}).get("model") or existing.get("model"),
+            "token": tok, "last_seen": existing.get("last_seen")}
+        save_registry(self.registry)
+        rec["status"] = "approved"
+        rec["device_id"] = device_id
+        rec["token"] = tok
+        save_pairings(pairings)
+        return web.json_response({"ok": True, "device_id": device_id, "approved": code})
+
+    async def pair_poll_handler(self, request):
+        """Agent polls for the operator's decision. The token is handed
+        over exactly once; the record is scrubbed on delivery."""
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        code = str(body.get("code") or "")
+        pairings = load_pairings()
+        rec = pairings.get(code)
+        if rec is None or time.time() - rec.get("created_at", 0) > PAIRING_TTL:
+            return web.json_response({"status": "unknown"})
+        if rec.get("status") == "approved" and not rec.get("delivered"):
+            token = rec.get("token")
+            rec["delivered"] = True
+            rec["token"] = None
+            save_pairings(pairings)
+            return web.json_response({"status": "approved",
+                                      "device_id": rec.get("device_id"),
+                                      "token": token})
+        if rec.get("status") == "approved":
+            return web.json_response({"status": "unknown"})
+        return web.json_response({"status": "pending"})
+
+    async def pair_qr_handler(self, request):
+        """QR module matrix for the pairing code, so the agent can draw
+        the QR on the TV screen without carrying a QR library itself."""
+        code = request.query.get("code") or ""
+        if not (code.isdigit() and len(code) == 6):
+            return web.json_response({"error": "bad_code"}, status=400)
+        try:
+            import qrcode
+        except Exception:
+            return web.json_response({"error": "qr_unavailable"}, status=501)
+        base = os.environ.get("RELAY_PUBLIC_BASE") or "https://tv.89.58.60.97.sslip.io"
+        qr = qrcode.QRCode(border=0)
+        qr.add_data(base + "/pair/" + code)
+        qr.make(fit=True)
+        rows = ["".join("1" if cell else "0" for cell in row) for row in qr.get_matrix()]
+        return web.json_response({"size": len(rows), "modules": rows})
+
+    async def pair_page_handler(self, request):
+        """Human page behind the QR. Informational only: approval happens
+        on the server side, this page connects nothing."""
+        code = request.match_info.get("code") or ""
+        rec = load_pairings().get(code)
+        model = ""
+        if rec:
+            raw = str((rec.get("capabilities") or {}).get("model") or "")
+            model = "".join(ch for ch in raw if ch.isalnum() or ch in " -_")
+        state = ("не найден или истёк" if not rec else
+                 "подтверждён" if rec.get("status") == "approved"
+                 else "ожидает подтверждения оператора")
+        page = ("<!doctype html><meta charset='utf-8'><title>TV Agent pairing</title>"
+                "<body style='font-family:sans-serif;max-width:34em;margin:3em auto;padding:0 1em'>"
+                "<h1>TV Agent — сопряжение</h1>"
+                f"<p>Код: <b>{code}</b></p><p>Устройство: {model or '—'}</p>"
+                f"<p>Состояние: {state}.</p>"
+                "<p>Подтверждение выполняет оператор сервера. Эта страница ничего не подключает сама.</p></body>")
+        return web.Response(text=page, content_type="text/html")
+
     # ---------- screenshots (ui.shot) ----------
 
     async def agent_shot_handler(self, request):
@@ -422,14 +550,15 @@ async def api_key_middleware(request, handler):
     /api/shot/* only, and only within their device scope; handlers enforce
     the scope via request["guest"] (None means master). Fail closed.
     The /ws agent path and /admin/token are not handled here."""
-    if request.path in ("/devices", "/cmd", "/admin/publish_update") \
-            or request.path.startswith("/api/shot/"):
+    if request.path in ("/devices", "/cmd") \
+            or request.path.startswith("/api/shot/") \
+            or request.path.startswith("/admin/"):
         master = os.environ.get("RELAY_API_KEY") or ""
         given = request.headers.get("X-Api-Key") or ""
         if master and secrets.compare_digest(given, master):
             request["guest"] = None
             return await handler(request)
-        if request.path == "/admin/publish_update":
+        if request.path.startswith("/admin/"):
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
         guest = find_guest(given)
         if guest is None:
@@ -448,8 +577,13 @@ def make_app():
     app.router.add_get("/agent/update.json", r.update_manifest_handler)
     app.router.add_get("/agent/app.apk", r.update_apk_handler)
     app.router.add_post("/agent/shot", r.agent_shot_handler)
+    app.router.add_post("/agent/pair/request", r.pair_request_handler)
+    app.router.add_post("/agent/pair/poll", r.pair_poll_handler)
+    app.router.add_get("/agent/pair/qr", r.pair_qr_handler)
+    app.router.add_get("/pair/{code}", r.pair_page_handler)
     app.router.add_get("/api/shot/{device_id}", r.api_shot_handler)
     app.router.add_post("/admin/publish_update", r.publish_update_handler)
+    app.router.add_post("/admin/approve_pairing", r.approve_pairing_handler)
     app.router.add_get("/d/{slug}/app-tv1.apk", r.transition_apk_handler)
     return app
 
@@ -463,7 +597,42 @@ if __name__ == "__main__":
     ap.add_argument("--guest-days", type=int, default=0, help="expiry in days for --new-guest (0 = no expiry)")
     ap.add_argument("--list-guests", action="store_true", help="list guest keys (names/scopes only) and exit")
     ap.add_argument("--revoke-guest", metavar="NAME", help="revoke a guest key by name and exit")
+    ap.add_argument("--list-pairings", action="store_true", help="list pairing requests and exit")
+    ap.add_argument("--approve-pairing", metavar="CODE", help="approve a pairing code and exit")
+    ap.add_argument("--device-id", metavar="ID", help="device id for --approve-pairing")
+    ap.add_argument("--name", metavar="NAME", help="device name for --approve-pairing")
     a = ap.parse_args()
+    if a.list_pairings:
+        now = time.time()
+        out = []
+        for code, rec in sorted(load_pairings().items()):
+            out.append({"code": code, "status": rec.get("status"),
+                        "model": (rec.get("capabilities") or {}).get("model"),
+                        "age_s": int(now - rec.get("created_at", now))})
+        print(json.dumps(out, indent=1))
+        sys.exit(0)
+    if a.approve_pairing:
+        pairings = load_pairings()
+        rec = pairings.get(a.approve_pairing)
+        if rec is None or rec.get("status") != "pending":
+            print(json.dumps({"ok": False, "error": "no_pending_pairing"}))
+            sys.exit(1)
+        if not a.device_id:
+            print(json.dumps({"ok": False, "error": "device_id_required"}))
+            sys.exit(1)
+        reg = load_registry()
+        tok = secrets.token_urlsafe(24)
+        existing = reg.get(a.device_id) or {}
+        reg[a.device_id] = {"name": a.name or existing.get("name") or a.device_id,
+                            "model": (rec.get("capabilities") or {}).get("model") or existing.get("model"),
+                            "token": tok, "last_seen": existing.get("last_seen")}
+        save_registry(reg)
+        rec["status"] = "approved"
+        rec["device_id"] = a.device_id
+        rec["token"] = tok
+        save_pairings(pairings)
+        print(json.dumps({"ok": True, "device_id": a.device_id, "approved": a.approve_pairing}))
+        sys.exit(0)
     if a.list_guests:
         print(json.dumps([{k: g.get(k) for k in ("name", "devices", "expires_at", "revoked")}
                           for g in load_guests()], indent=1))
