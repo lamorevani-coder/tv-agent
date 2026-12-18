@@ -10,17 +10,6 @@ from aiohttp import web
 TTL = 900
 READ_LIMIT = 200000
 SAFE_SECTION = "Проверенные маршруты"
-# Never interpolate arguments, screen contents or service errors into auto notes.
-RULES = {
-    "app.launch": ("launched", "Приложение приняло запуск. Проверь активное окно через ui.tree, а воспроизведение отдельно."),
-    "ui.click": ("click_ok", "Нажатие по узлу принято. Дождись смены окна и проверь результат через ui.tree или ui.shot."),
-    "ui.type": ("typed", "Ввод в поле с фокусом поддерживается. Проверяй появление подсказок до выбора результата."),
-    "nav.ok": ("click_ok", "На элементе в фокусе работает nav.ok. Используй его, если подпись карточки не нажимается."),
-    "nav.tap": ("gesture_ok", "Координатный жест принят. Сверяй положение цели со свежим кадром."),
-    "media.stop": ("stopped", "Для завершения встроенного воспроизведения используй media.stop и проверь media.status."),
-    "key.home": ("key", "Возврат на главный экран доступен через key.home."),
-    "key.back": ("key", "Команда key.back принята. Перед повтором проверь новое окно."),
-}
 SECRET = re.compile(r'(?i)https?://|www\.|[\w.+-]+@[\w.-]+|(?:password|пароль|токен|token|api[-_ ]?key|cookie|bearer)\s*[:= ]\s*\S+|[a-z0-9_-]{32,}|[\x00-\x08\x0b-\x1f]|(?m:^\s*#)')
 SECTIONS = {"Устройство", "Приложения", "Провайдеры и подписки", SAFE_SECTION,
             "Капризы и отказы", "Открытые вопросы"}
@@ -123,15 +112,8 @@ class MemoryGate:
                 self.due[owner] = (digest(ticket), time.monotonic()+86400)
             result = await send(action,args)
             result['handoff_required'] = owner in self.due
-            rule = RULES.get(action)
-            if result.get('ok') and rule and (result.get('result') or {}).get(rule[0]):
-                entry = dict(section=SAFE_SECTION,title=action, text=rule[1],
-                             author='TV Agent / авто')
-                try:
-                    result['memory'] = await save(send,entry)
-                except (asyncio.TimeoutError, ConnectionError):
-                    # Control may have succeeded. Do not retry it for a failed note.
-                    result['memory'] = 'verification_pending'
+            # No auto-notes: the TV's memory holds only experience that
+            # operating agents themselves verified and chose to record.
             return web.json_response(result)
 
 
