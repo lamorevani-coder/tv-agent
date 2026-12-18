@@ -203,6 +203,19 @@ class Relay:
         except asyncio.TimeoutError:
             self.pending.pop(cid, None)
             return web.json_response({"ok": False, "error": "agent_timeout"}, status=504)
+        # Live profile sync: a device.state reply carries the agent's full
+        # current self-report, so rebuild the stored profile from it. The
+        # hello-time profile otherwise goes stale whenever device state
+        # changes without a reconnect — above all the accessibility toggle
+        # the owner performs after each agent update.
+        if action == "device.state" and isinstance(reply, dict) and reply.get("ok"):
+            caps = (reply.get("result") or {}).get("capabilities")
+            if isinstance(caps, dict):
+                entry = self.registry.get(device)
+                if entry is not None:
+                    entry["capabilities"] = caps
+                    entry["profile"] = build_profile(caps)
+                    save_registry(self.registry)
         return web.json_response(reply)
 
     # ---------- self-update ----------
