@@ -61,6 +61,22 @@ public final class Capabilities {
         return caps;
     }
 
+    /** Launchable apps with human labels, for the device.apps command. */
+    static JSONArray appsWithLabels(Context ctx) {
+        PackageManager pm = ctx.getPackageManager();
+        JSONArray out = new JSONArray();
+        for (String pkg : launchableApps(ctx)) {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("package", pkg);
+                CharSequence label = pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0));
+                o.put("label", label != null ? label.toString() : "");
+            } catch (Exception ignored) { }
+            out.put(o);
+        }
+        return out;
+    }
+
     static List<String> launchableApps(Context ctx) {
         PackageManager pm = ctx.getPackageManager();
         List<String> out = new ArrayList<>();

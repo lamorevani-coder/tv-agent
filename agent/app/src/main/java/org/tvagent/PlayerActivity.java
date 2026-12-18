@@ -39,6 +39,25 @@ public class PlayerActivity extends Activity {
     private VideoView video;
     private String currentUrl = "";
 
+    /** Playback status of the built-in player, for the media.status command.
+     *  Reports only this player's own state; third-party players are read
+     *  through the UI (tree/shot), not from here. */
+    public static JSONObject statusJson() {
+        JSONObject st = new JSONObject();
+        try {
+            PlayerActivity p = instance;
+            boolean active = p != null && p.video != null;
+            st.put("active", active);
+            if (active) {
+                st.put("playing", p.video.isPlaying());
+                st.put("position_ms", p.video.getCurrentPosition());
+                st.put("duration_ms", p.video.getDuration());
+                st.put("url", schemeHost(p.currentUrl));
+            }
+        } catch (Exception ignored) { }
+        return st;
+    }
+
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         instance = this;

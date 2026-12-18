@@ -71,6 +71,7 @@ Relay — обычный интегратор: к нему может подкл
 | action | args | result |
 |---|---|---|
 | `device.state` | — | `{screen_on, volume, muted, foreground, capabilities}` |
+| `device.apps` | — | `{apps: [{package, label}], count}` — запускаемые приложения с человеческими подписями (с v0.2.12; раньше список жил только внутри capabilities в device.state) |
 | `volume.set` | `{level:int}` (шкала потока music) | `{volume}` |
 | `volume.up` / `volume.down` | — | `{volume}` |
 | `volume.mute` | — | `{muted}` |
@@ -80,6 +81,7 @@ Relay — обычный интегратор: к нему может подкл
 | `key.home` / `key.back` | — | `{key}` (нужен AccessibilityService) |
 | `screen.off` | — | `{screen_on:false}` |
 | `media.play_pause` / `media.next` / `media.prev` | — | `{media}` |
+| `media.status` | — | `{active, playing, position_ms, duration_ms, url}` — состояние встроенного плеера агента (с v0.2.12); чужие плееры этим не описываются, их состояние читается через ui.tree/ui.shot |
 | `media.play` | `{url}` | `{playing:true}` — встроенный проигрыватель агента (с v0.2.5): полноэкранный `PlayerActivity` на нативном MediaPlayer/VideoView, HLS играет сам Android. Чужие плееры внешним VIEW-интентом поток не принимают (молча отвергают), поэтому рендер — внутри тонкого клиента. Повторный `media.play` при открытом плеере (singleTop) переключает поток через `onNewIntent`. Пустой url — ошибка `missing_url` |
 | `media.stop` | — | `{stopped:true\|false}` — закрывает встроенный плеер, если он открыт; `false` — плеер не был открыт (честный ответ, не мнимый успех) |
 | `update.check` | — | результат проверки самообновления, см. раздел 7 |

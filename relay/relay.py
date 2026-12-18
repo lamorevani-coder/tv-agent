@@ -62,8 +62,8 @@ def build_profile(report):
     screen = report.get("screen") or {}
     width = screen.get("width") or 0
     a11y = bool(report.get("accessibility_enabled"))
-    actions = ["device.state", "app.launch", "app.youtube_search",
-               "media.play", "media.stop", "update.check"]
+    actions = ["device.state", "device.apps", "app.launch", "app.youtube_search",
+               "media.play", "media.stop", "media.status", "update.check"]
     if "music" in streams:
         actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
                     "media.play_pause", "media.next", "media.prev"]

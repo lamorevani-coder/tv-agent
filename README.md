@@ -52,7 +52,7 @@ built-in player, UI navigation and screenshots; a second, independent agent
 connected with only a written brief and drove a third-party app end-to-end
 on its first attempt.
 
-Agent version: **0.2.11** (protocol v1, additive).
+Agent version: **0.2.12** (protocol v1, additive).
 
 ## Layout
 

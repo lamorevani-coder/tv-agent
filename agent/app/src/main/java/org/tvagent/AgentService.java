@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.view.KeyEvent;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.concurrent.TimeUnit;
@@ -339,6 +340,16 @@ public class AgentService extends Service {
                     st.put("agent_version_name", BuildConfig.VERSION_NAME);
                     st.put("capabilities", Capabilities.collect(this));
                     return ok(r, st);
+                }
+                case "device.apps": {
+                    JSONArray apps = Capabilities.appsWithLabels(this);
+                    JSONObject r2 = new JSONObject();
+                    r2.put("apps", apps);
+                    r2.put("count", apps.length());
+                    return ok(r, r2);
+                }
+                case "media.status": {
+                    return ok(r, PlayerActivity.statusJson());
                 }
                 // Stage 2 — honest stubs, not silent success:
                 case "screen.shot":
