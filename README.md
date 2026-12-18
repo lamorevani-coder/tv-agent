@@ -52,7 +52,12 @@ built-in player, UI navigation and screenshots; a second, independent agent
 connected with only a written brief and drove a third-party app end-to-end
 on its first attempt.
 
-Agent version: **0.2.13** (protocol v1, additive).
+Agent version: **0.2.14** (protocol v1, additive). The TV's experience
+file (`knowledge.md`) lives on the TV itself, inside the agent app —
+agents read it before driving the device and append what they learn;
+for guarded devices the relay enforces the read as a technical
+condition of control (HTTP 428 without a session), for master and
+guest keys alike.
 
 ## Layout
 
