@@ -87,6 +87,45 @@ PAIRINGS_FILE = os.path.join(BASE, "pairings.json")
 PAIRING_TTL = 600
 
 
+KNOWLEDGE_DIR = os.path.join(BASE, "knowledge")
+KNOWLEDGE_SECTIONS = ["Устройство", "Приложения", "Провайдеры и подписки",
+                      "Проверенные маршруты", "Капризы и отказы",
+                      "Открытые вопросы"]
+
+KNOWLEDGE_SCAFFOLD = """# Память телевизора {device_id}
+
+Этот файл — опыт работы с конкретным телевизором и его приложениями.
+Каркас создали при подключении устройства, а пополняет каждый агент,
+который работает с этим телевизором: нашёл факт — запиши, проверил
+маршрут — запиши, наткнулся на отказ — запиши. Читать перед началом
+работы с устройством (GET /api/knowledge/{device_id}), пополнять через
+POST /api/knowledge/{device_id}/append.
+
+"""
+
+
+def knowledge_path(device_id):
+    safe = "".join(ch for ch in str(device_id) if ch.isalnum() or ch in "-_")
+    return os.path.join(KNOWLEDGE_DIR, safe + ".md")
+
+
+def scaffold_knowledge(device_id):
+    """Create the device's memory file (section scaffold) if absent.
+    Operators create the frame; agents only ever append experience."""
+    path = knowledge_path(device_id)
+    if os.path.exists(path):
+        return path
+    os.makedirs(KNOWLEDGE_DIR, exist_ok=True)
+    body = KNOWLEDGE_SCAFFOLD.format(device_id=device_id)
+    for section in KNOWLEDGE_SECTIONS:
+        body += f"## {section}\n\n"
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(body)
+    os.replace(tmp, path)
+    return path
+
+
 def load_pairings():
     try:
         with open(PAIRINGS_FILE) as f:
@@ -346,6 +385,7 @@ class Relay:
             "model": (rec.get("capabilities") or {}).get("model") or existing.get("model"),
             "token": tok, "last_seen": existing.get("last_seen")}
         save_registry(self.registry)
+        scaffold_knowledge(device_id)
         rec["status"] = "approved"
         rec["device_id"] = device_id
         rec["token"] = tok
@@ -445,6 +485,64 @@ class Relay:
         resp = web.FileResponse(path)
         resp.content_type = "image/jpeg"
         return resp
+
+    # ---------- per-device knowledge (the TV's memory file) ----------
+
+    async def knowledge_get_handler(self, request):
+        """The device's experience file, as accumulated by every agent
+        that has worked with this TV. Read it before operating."""
+        device_id = request.match_info.get("device_id") or ""
+        guest = request.get("guest")
+        if guest is not None and not guest_allows(guest, device_id):
+            return web.json_response({"ok": False, "error": "out_of_scope"}, status=403)
+        if device_id not in self.registry:
+            return web.json_response({"ok": False, "error": "unknown_device"}, status=404)
+        path = scaffold_knowledge(device_id)
+        with open(path) as f:
+            content = f.read()
+        return web.json_response({"ok": True, "device_id": device_id,
+                                  "updated_at": os.path.getmtime(path),
+                                  "content": content})
+
+    async def knowledge_append_handler(self, request):
+        """Append one dated entry under a section of the device's memory
+        file. The scaffold is fixed; entries land at the end of their
+        section (a new section is created at the end if unknown)."""
+        device_id = request.match_info.get("device_id") or ""
+        guest = request.get("guest")
+        if guest is not None and not guest_allows(guest, device_id):
+            return web.json_response({"ok": False, "error": "out_of_scope"}, status=403)
+        if device_id not in self.registry:
+            return web.json_response({"ok": False, "error": "unknown_device"}, status=404)
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        section = str(body.get("section") or "").strip()
+        title = str(body.get("title") or "").strip()
+        text = str(body.get("text") or "").strip()
+        author = str(body.get("author") or "agent").strip()
+        if not section or not text:
+            return web.json_response({"ok": False, "error": "section_and_text_required"}, status=400)
+        path = scaffold_knowledge(device_id)
+        with open(path) as f:
+            content = f.read()
+        stamp = time.strftime("%Y-%m-%d %H:%M CET", time.localtime())
+        entry = f"### {stamp} — {title or 'запись'} _({author})_\n\n{text}\n\n"
+        marker = f"## {section}\n"
+        if marker in content:
+            start = content.index(marker) + len(marker)
+            nxt = content.find("\n## ", start)
+            if nxt == -1:
+                content = content.rstrip("\n") + "\n\n" + entry
+            else:
+                content = content[:nxt].rstrip("\n") + "\n\n" + entry + content[nxt + 1:]
+        else:
+            content = content.rstrip("\n") + f"\n\n## {section}\n\n" + entry
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(content)
+        os.replace(tmp, path)
+        return web.json_response({"ok": True, "device_id": device_id,
+                                  "section": section, "appended": len(entry)})
 
     async def update_manifest_handler(self, request):
         if not self._device_auth(request):
@@ -552,6 +650,7 @@ async def api_key_middleware(request, handler):
     The /ws agent path and /admin/token are not handled here."""
     if request.path in ("/devices", "/cmd") \
             or request.path.startswith("/api/shot/") \
+            or request.path.startswith("/api/knowledge/") \
             or request.path.startswith("/admin/"):
         master = os.environ.get("RELAY_API_KEY") or ""
         given = request.headers.get("X-Api-Key") or ""
@@ -582,6 +681,8 @@ def make_app():
     app.router.add_get("/agent/pair/qr", r.pair_qr_handler)
     app.router.add_get("/pair/{code}", r.pair_page_handler)
     app.router.add_get("/api/shot/{device_id}", r.api_shot_handler)
+    app.router.add_get("/api/knowledge/{device_id}", r.knowledge_get_handler)
+    app.router.add_post("/api/knowledge/{device_id}/append", r.knowledge_append_handler)
     app.router.add_post("/admin/publish_update", r.publish_update_handler)
     app.router.add_post("/admin/approve_pairing", r.approve_pairing_handler)
     app.router.add_get("/d/{slug}/app-tv1.apk", r.transition_apk_handler)
