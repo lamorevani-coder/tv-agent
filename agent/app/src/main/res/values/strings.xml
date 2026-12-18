@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_desc">TV Agent: allows a home relay to send remote-control commands (home, back, screen off) to this TV.</string>
+</resources>

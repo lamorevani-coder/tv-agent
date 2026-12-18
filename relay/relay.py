@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+"""TV Agent relay: WSS/WS endpoint for TV agents + HTTP API for Muse.
+
+One process, aiohttp only. Device registry in devices.json (token per device).
+No offline queue: a command to an offline device returns device_offline.
+
+Protocol (JSON):
+  agent -> relay : {"type":"hello","device_id":...,"name":...,"model":...,"token":...}
+  relay -> agent : {"type":"hello_ok"} | {"type":"error","error":"bad_token"}
+  agent -> relay : {"type":"ping"}            relay -> agent: {"type":"pong"}
+  relay -> agent : {"id":...,"action":...,"args":{...}}
+  agent -> relay : {"id":...,"ok":true,"result":{...}} | {"id":...,"ok":false,"error":...}
+
+HTTP API:
+  GET  /devices           -> {"devices":[{device_id,name,model,online,last_seen}]}
+  POST /cmd {device, action, args} -> agent reply verbatim (waits, timeout)
+  POST /admin/token {device_id, name} -> {device_id, token}  (CLI/local use)
+  GET /devices and POST /cmd require header X-Api-Key matching the
+  RELAY_API_KEY environment variable; missing/wrong key -> 401.
+  The agent WebSocket path (/ws) is unchanged and uses per-device tokens.
+
+Self-update (see PROTOCOL.md "Self-update"):
+  GET  /agent/update.json  header X-Device-Token (any registered device)
+                           -> published manifest or 404 no_update_published
+  GET  /agent/app.apk      same token -> published APK file
+  POST /admin/publish_update  X-Api-Key; multipart (file, versionCode,
+                           versionName) or raw APK body + query params;
+                           stores APK + manifest atomically in update/
+  GET  /d/<slug>/app-tv1.apk  one-time transition delivery: unguessable
+                           slug path (stored in update/transition.slug),
+                           no headers; serves the same published APK.
+  Agent WS messages {"type":"event","name":...,"data":{...}} are logged.
+
+Screenshots (ui.shot, agent 0.2.9+):
+  POST /agent/shot         header X-Device-Token -> stores the JPEG body
+                           as that device's last shot in shots/<device_id>.jpg
+  GET  /api/shot/<device_id>  X-Api-Key -> image/jpeg, or 404 no_shot
+Run:  .venv/bin/python relay.py --port 8765
+"""
+import argparse, asyncio, hashlib, json, os, secrets, sys, time, uuid
+from aiohttp import web
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+REGISTRY = os.path.join(BASE, "devices.json")
+PAYLOAD_FILE = os.path.join(BASE, "payload.json")
+UPDATE_DIR = os.path.join(BASE, "update")
+SHOTS_DIR = os.path.join(BASE, "shots")
+EVENTS_LOG = os.path.join(BASE, "update-events.log")
+CMD_TIMEOUT = 15.0
+UPDATE_CMD_TIMEOUT = 60.0
+
+def build_profile(report):
+    """Server-side device profile, derived ONLY from the agent's raw self-report.
+    The agent stays a thin executor; all adaptation logic lives here, on the
+    server, so it can evolve without ever updating the APK on the TVs.
+    No brand branching and no external model databases (stage 2)."""
+    if not isinstance(report, dict):
+        return None
+    api = report.get("api_level") or 0
+    apps = report.get("launchable_apps") or []
+    streams = report.get("audio_streams") or []
+    screen = report.get("screen") or {}
+    width = screen.get("width") or 0
+    a11y = bool(report.get("accessibility_enabled"))
+    actions = ["device.state", "app.launch", "app.youtube_search",
+               "media.play", "media.stop", "update.check"]
+    if "music" in streams:
+        actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
+                    "media.play_pause", "media.next", "media.prev"]
+    if a11y:
+        actions += ["key.home", "key.back"]
+        if api >= 28:
+            actions += ["screen.off"]
+        actions += ["ui.tree", "ui.click", "ui.scroll", "ui.type",
+                    "nav.up", "nav.down", "nav.left", "nav.right",
+                    "nav.ok", "nav.tap"]
+        if api >= 30:
+            actions += ["ui.shot"]
+    return {
+        "supported_actions": actions,
+        "volume_stream": "music" if "music" in streams else None,
+        "needs_accessibility_for": ["key.home", "key.back", "screen.off"],
+        "accessibility_ok": a11y,
+        "screen_class": "uhd" if width >= 3840 else ("fhd" if width >= 1920 else "hd" if width >= 1280 else "sd"),
+        "youtube_search_via_deeplink": True,
+        "youtube_app_installed": "com.google.android.youtube.tv" in apps or "com.google.android.youtube" in apps,
+        "launchable_app_count": len(apps),
+    }
+
+def current_payload():
+    """Server's payload decision for agents: {version, url, sha256} or None.
+    Payload is DATA (UX description / module config), never a silent APK swap —
+    Android cannot reinstall the client APK without the owner."""
+    if os.path.exists(PAYLOAD_FILE):
+        try:
+            with open(PAYLOAD_FILE) as f:
+                p = json.load(f)
+            if all(k in p for k in ("version", "url", "sha256")):
+                return p
+        except Exception:
+            pass
+    return None
+
+def load_registry():
+    if os.path.exists(REGISTRY):
+        with open(REGISTRY) as f: return json.load(f)
+    return {}
+
+def save_registry(reg):
+    tmp = REGISTRY + ".tmp"
+    with open(tmp, "w") as f: json.dump(reg, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, REGISTRY)
+
+class Relay:
+    def __init__(self):
+        self.registry = load_registry()          # device_id -> {name, model, token, last_seen}
+        self.conns = {}                          # device_id -> ws
+        self.pending = {}                        # cmd id -> Future
+
+    async def ws_handler(self, request):
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        device_id = None
+        try:
+            async for msg in ws:
+                if msg.type != web.WSMsgType.TEXT:
+                    continue
+                try: data = json.loads(msg.data)
+                except Exception: continue
+                mtype = data.get("type")
+                if mtype == "hello":
+                    device_id = str(data.get("device_id") or "")
+                    token = str(data.get("token") or "")
+                    entry = self.registry.get(device_id)
+                    if not device_id or entry is None or entry.get("token") != token:
+                        await ws.send_json({"type": "error", "error": "bad_token"})
+                        await ws.close(); return ws
+                    entry["name"] = data.get("name") or entry.get("name")
+                    entry["model"] = data.get("model") or entry.get("model")
+                    if isinstance(data.get("capabilities"), dict):
+                        entry["capabilities"] = data["capabilities"]
+                        entry["profile"] = build_profile(data["capabilities"])
+                    entry["last_seen"] = time.time()
+                    save_registry(self.registry)
+                    self.conns[device_id] = ws
+                    reply = {"type": "hello_ok", "device_id": device_id}
+                    payload = current_payload()
+                    if payload:
+                        reply["payload"] = payload
+                    await ws.send_json(reply)
+                elif mtype == "ping":
+                    if device_id in self.registry:
+                        self.registry[device_id]["last_seen"] = time.time()
+                    await ws.send_json({"type": "pong"})
+                elif mtype == "event":
+                    # Agent lifecycle events (self-update etc.): log only.
+                    line = "%s event device=%s name=%s data=%s" % (
+                        time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        device_id, data.get("name"),
+                        json.dumps(data.get("data") or {}, ensure_ascii=False))
+                    print(line, flush=True)
+                    try:
+                        with open(EVENTS_LOG, "a") as f: f.write(line + "\n")
+                    except Exception:
+                        pass
+                elif "id" in data and "ok" in data:
+                    fut = self.pending.pop(str(data["id"]), None)
+                    if fut and not fut.done(): fut.set_result(data)
+        finally:
+            if device_id and self.conns.get(device_id) is ws:
+                del self.conns[device_id]
+            if device_id in self.registry:
+                self.registry[device_id]["last_seen"] = time.time(); save_registry(self.registry)
+        return ws
+
+    async def devices_handler(self, request):
+        out = []
+        for did, e in sorted(self.registry.items()):
+            out.append({"device_id": did, "name": e.get("name"), "model": e.get("model"),
+                        "online": did in self.conns, "last_seen": e.get("last_seen"),
+                        "capabilities": e.get("capabilities"), "profile": e.get("profile")})
+        return web.json_response({"devices": out})
+
+    async def cmd_handler(self, request):
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        device = body.get("device"); action = body.get("action"); args = body.get("args") or {}
+        if not device or not action:
+            return web.json_response({"ok": False, "error": "device_and_action_required"}, status=400)
+        ws = self.conns.get(device)
+        if device not in self.registry:
+            return web.json_response({"ok": False, "error": "unknown_device"}, status=404)
+        if ws is None or ws.closed:
+            return web.json_response({"ok": False, "error": "device_offline", "device": device})
+        cid = uuid.uuid4().hex
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[cid] = fut
+        # update.check includes a full APK download on the agent side.
+        timeout = UPDATE_CMD_TIMEOUT if action == "update.check" else CMD_TIMEOUT
+        try:
+            await ws.send_json({"id": cid, "action": action, "args": args})
+            reply = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            self.pending.pop(cid, None)
+            return web.json_response({"ok": False, "error": "agent_timeout"}, status=504)
+        return web.json_response(reply)
+
+    # ---------- self-update ----------
+
+    def _device_auth(self, request):
+        """X-Device-Token must match ANY registered device's token."""
+        given = request.headers.get("X-Device-Token") or ""
+        if not given:
+            return False
+        return any(secrets.compare_digest(given, str(e.get("token") or ""))
+                   for e in self.registry.values())
+
+    def _device_id_for_token(self, request):
+        """Resolve X-Device-Token to its registered device_id, or None."""
+        given = request.headers.get("X-Device-Token") or ""
+        if not given:
+            return None
+        for did, e in self.registry.items():
+            if secrets.compare_digest(given, str(e.get("token") or "")):
+                return did
+        return None
+
+    # ---------- screenshots (ui.shot) ----------
+
+    async def agent_shot_handler(self, request):
+        """Agent uploads a JPEG screenshot of its screen. Authenticated
+        by the device token; the shot is stored as that device's last
+        shot, atomically replacing the previous one."""
+        device_id = self._device_id_for_token(request)
+        if device_id is None:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        body = await request.read()
+        if not body:
+            return web.json_response({"ok": False, "error": "empty_shot"}, status=400)
+        os.makedirs(SHOTS_DIR, exist_ok=True)
+        path = os.path.join(SHOTS_DIR, device_id + ".jpg")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f: f.write(body)
+        os.replace(tmp, path)
+        print("%s shot device=%s size=%s" % (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), device_id, len(body)), flush=True)
+        return web.json_response({"ok": True, "size": len(body)})
+
+    async def api_shot_handler(self, request):
+        """Operator fetches a device's last screenshot (X-Api-Key via
+        the middleware). 404 no_shot until the agent uploads one."""
+        device_id = request.match_info.get("device_id") or ""
+        path = os.path.join(SHOTS_DIR, device_id + ".jpg")
+        if device_id not in self.registry or not os.path.exists(path):
+            return web.json_response({"error": "no_shot"}, status=404)
+        resp = web.FileResponse(path)
+        resp.content_type = "image/jpeg"
+        return resp
+
+    async def update_manifest_handler(self, request):
+        if not self._device_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        path = os.path.join(UPDATE_DIR, "update.json")
+        if not os.path.exists(path):
+            return web.json_response({"error": "no_update_published"}, status=404)
+        try:
+            with open(path) as f: manifest = json.load(f)
+        except Exception:
+            return web.json_response({"error": "no_update_published"}, status=404)
+        return web.json_response(manifest)
+
+    async def update_apk_handler(self, request):
+        if not self._device_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        path = os.path.join(UPDATE_DIR, "app.apk")
+        if not os.path.exists(path):
+            return web.json_response({"error": "no_update_published"}, status=404)
+        resp = web.FileResponse(path)
+        resp.content_type = "application/vnd.android.package-archive"
+        return resp
+
+    async def transition_apk_handler(self, request):
+        """One-time transition delivery: unguessable slug path, no headers.
+        The slug lives in update/transition.slug (server-side only); the
+        route serves the currently published update APK. Remove the slug
+        file to retire the channel."""
+        slug = request.match_info.get("slug") or ""
+        slug_file = os.path.join(UPDATE_DIR, "transition.slug")
+        expected = ""
+        try:
+            with open(slug_file) as f: expected = f.read().strip()
+        except Exception:
+            pass
+        if not expected or not secrets.compare_digest(slug, expected):
+            return web.json_response({"error": "not_found"}, status=404)
+        path = os.path.join(UPDATE_DIR, "app.apk")
+        if not os.path.exists(path):
+            return web.json_response({"error": "no_update_published"}, status=404)
+        resp = web.FileResponse(path)
+        resp.content_type = "application/vnd.android.package-archive"
+        return resp
+
+    async def publish_update_handler(self, request):
+        apk_bytes = None
+        version_code = 0
+        version_name = ""
+        try:
+            if (request.content_type or "").startswith("multipart/"):
+                reader = await request.multipart()
+                async for part in reader:
+                    if part.name in ("file", "apk"):
+                        apk_bytes = await part.read()
+                    elif part.name == "versionCode":
+                        version_code = int((await part.text()).strip() or 0)
+                    elif part.name == "versionName":
+                        version_name = (await part.text()).strip()
+            else:
+                apk_bytes = await request.read()
+                version_code = int(request.query.get("versionCode") or 0)
+                version_name = request.query.get("versionName") or ""
+        except Exception:
+            import traceback; traceback.print_exc()
+            return web.json_response({"ok": False, "error": "bad_publish_request"}, status=400)
+        if not apk_bytes:
+            return web.json_response({"ok": False, "error": "apk_required"}, status=400)
+        if not version_code:
+            return web.json_response({"ok": False, "error": "version_code_required"}, status=400)
+        sha = hashlib.sha256(apk_bytes).hexdigest()
+        manifest = {"versionCode": version_code, "versionName": version_name,
+                    "sha256": sha, "size": len(apk_bytes),
+                    "apk_url": "/agent/app.apk",
+                    "published_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        os.makedirs(UPDATE_DIR, exist_ok=True)
+        # Atomic publish: APK file first, manifest last (agents key on it).
+        tmp_apk = os.path.join(UPDATE_DIR, "app.apk.tmp")
+        with open(tmp_apk, "wb") as f: f.write(apk_bytes)
+        os.replace(tmp_apk, os.path.join(UPDATE_DIR, "app.apk"))
+        tmp_json = os.path.join(UPDATE_DIR, "update.json.tmp")
+        with open(tmp_json, "w") as f: json.dump(manifest, f, indent=2)
+        os.replace(tmp_json, os.path.join(UPDATE_DIR, "update.json"))
+        print("%s publish_update versionCode=%s versionName=%s sha256=%s size=%s" % (
+            manifest["published_at"], version_code, version_name, sha, len(apk_bytes)), flush=True)
+        return web.json_response({"ok": True, **manifest})
+
+    async def token_handler(self, request):
+        try: body = await request.json()
+        except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
+        did = body.get("device_id")
+        if not did: return web.json_response({"ok": False, "error": "device_id_required"}, status=400)
+        token = secrets.token_urlsafe(24)
+        self.registry[did] = {"name": body.get("name") or did, "model": body.get("model"),
+                              "token": token, "last_seen": None}
+        save_registry(self.registry)
+        return web.json_response({"device_id": did, "token": token})
+
+@web.middleware
+async def api_key_middleware(request, handler):
+    """HTTP API (/devices, /cmd) requires header X-Api-Key equal to the
+    RELAY_API_KEY env var. Fail closed: no key configured or no/wrong
+    header -> 401 with a generic error. The /ws agent path and
+    /admin/token are not handled here."""
+    if request.path in ("/devices", "/cmd", "/admin/publish_update") \
+            or request.path.startswith("/api/shot/"):
+        master = os.environ.get("RELAY_API_KEY") or ""
+        guest = os.environ.get("RELAY_GUEST_KEY") or ""
+        given = request.headers.get("X-Api-Key") or ""
+        ok = bool(master) and secrets.compare_digest(given, master)
+        if not ok and guest and request.path != "/admin/publish_update":
+            ok = secrets.compare_digest(given, guest)
+        if not ok:
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    return await handler(request)
+
+def make_app():
+    r = Relay()
+    # client_max_size: APK uploads for publish_update exceed aiohttp's 1 MiB default.
+    app = web.Application(middlewares=[api_key_middleware], client_max_size=64 * 1024 * 1024)
+    app.router.add_get("/ws", r.ws_handler)
+    app.router.add_get("/devices", r.devices_handler)
+    app.router.add_post("/cmd", r.cmd_handler)
+    app.router.add_post("/admin/token", r.token_handler)
+    app.router.add_get("/agent/update.json", r.update_manifest_handler)
+    app.router.add_get("/agent/app.apk", r.update_apk_handler)
+    app.router.add_post("/agent/shot", r.agent_shot_handler)
+    app.router.add_get("/api/shot/{device_id}", r.api_shot_handler)
+    app.router.add_post("/admin/publish_update", r.publish_update_handler)
+    app.router.add_get("/d/{slug}/app-tv1.apk", r.transition_apk_handler)
+    return app
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--new-token", metavar="DEVICE_ID", help="generate token for device and exit")
+    a = ap.parse_args()
+    if a.new_token:
+        reg = load_registry()
+        tok = secrets.token_urlsafe(24)
+        reg[a.new_token] = {"name": a.new_token, "model": None, "token": tok, "last_seen": None}
+        save_registry(reg)
+        print(json.dumps({"device_id": a.new_token, "token": tok}))
+        sys.exit(0)
+    web.run_app(make_app(), host=a.host, port=a.port)

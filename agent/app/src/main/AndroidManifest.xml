@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Self-update: the agent may ask the system to install a newer APK
+         downloaded from its relay. Android still shows the system
+         installer and the owner confirms — this permission only allows
+         offering the install, never a silent one. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Android 11+ package visibility: the agent must SEE all launchable apps
+         on the TV (its self-inventory and app.launch depend on it). Without
+         QUERY_ALL_PACKAGES (and the <queries> block below) PackageManager
+         filters queryIntentActivities/getLaunchIntentForPackage to a small
+         system subset. This app is distributed directly by the device owner,
+         not via Google Play, so the Play policy restriction on this
+         permission does not apply; it is used solely to enumerate and launch
+         the owner's own apps. -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <!-- Package-visibility declarations (Android 11+): make launcher and
+         leanback-launcher activities of other apps visible to this agent. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="TV Agent"
+        android:banner="@drawable/tv_banner"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="true">
+
+        <activity android:name=".MainActivity" android:exported="true"
+            android:screenOrientation="landscape">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Built-in stream player (v0.2.5): renders HLS inside the agent
+             (media.play / media.stop). Not exported — only the agent's own
+             service may open it. singleTop: a repeated media.play while the
+             player is open switches the stream via onNewIntent. -->
+        <activity android:name=".PlayerActivity" android:exported="false"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+
+        <service android:name=".AgentService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <service android:name=".TvAccessibilityService" android:exported="true"
+            android:label="TV Agent"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+
+        <!-- Serves the downloaded update APK to the system installer. -->
+        <provider android:name=".UpdateProvider"
+            android:authorities="org.tvagent.update"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <receiver android:name=".BootReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Self-recovery after a self-update: the installer kills the agent
+             process and Android never restarts it by itself, so the new
+             version wakes itself up on MY_PACKAGE_REPLACED (delivered only
+             to the replaced app — hence exported=false). -->
+        <receiver android:name=".PackageReplacedReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
