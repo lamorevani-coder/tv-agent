@@ -351,6 +351,14 @@ public class AgentService extends Service {
                 case "media.status": {
                     return ok(r, PlayerActivity.statusJson());
                 }
+                case "knowledge.read": {
+                    // The TV's memory file lives on the TV (v0.2.14);
+                    // the relay only routes this command.
+                    return ok(r, Knowledge.read(this, prefs != null ? prefs.deviceId : "tv"));
+                }
+                case "knowledge.append": {
+                    return ok(r, Knowledge.append(this, prefs != null ? prefs.deviceId : "tv", args));
+                }
                 // Stage 2 — honest stubs, not silent success:
                 case "screen.shot":
                 case "key.dpad":
