@@ -42,6 +42,45 @@ from aiohttp import web
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(BASE, "devices.json")
+GUESTS_FILE = os.path.join(BASE, "guests.json")
+
+
+def load_guests():
+    try:
+        with open(GUESTS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_guests(guests):
+    tmp = GUESTS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(guests, f, indent=1)
+    os.replace(tmp, GUESTS_FILE)
+
+
+def find_guest(key):
+    """Guest entry for a raw API key, or None. Keys are stored as sha256
+    hashes only; revoked or expired entries do not authenticate."""
+    if not key:
+        return None
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    for g in load_guests():
+        if g.get("revoked"):
+            continue
+        exp = g.get("expires_at")
+        if exp and time.time() > exp:
+            continue
+        if secrets.compare_digest(digest, str(g.get("sha256") or "")):
+            return g
+    return None
+
+
+def guest_allows(guest, device_id):
+    devices = (guest or {}).get("devices") or []
+    return "*" in devices or device_id in devices
 PAYLOAD_FILE = os.path.join(BASE, "payload.json")
 UPDATE_DIR = os.path.join(BASE, "update")
 SHOTS_DIR = os.path.join(BASE, "shots")
@@ -174,8 +213,11 @@ class Relay:
         return ws
 
     async def devices_handler(self, request):
+        guest = request.get("guest")
         out = []
         for did, e in sorted(self.registry.items()):
+            if guest is not None and not guest_allows(guest, did):
+                continue
             out.append({"device_id": did, "name": e.get("name"), "model": e.get("model"),
                         "online": did in self.conns, "last_seen": e.get("last_seen"),
                         "capabilities": e.get("capabilities"), "profile": e.get("profile")})
@@ -187,6 +229,9 @@ class Relay:
         device = body.get("device"); action = body.get("action"); args = body.get("args") or {}
         if not device or not action:
             return web.json_response({"ok": False, "error": "device_and_action_required"}, status=400)
+        guest = request.get("guest")
+        if guest is not None and not guest_allows(guest, device):
+            return web.json_response({"ok": False, "error": "out_of_scope"}, status=403)
         ws = self.conns.get(device)
         if device not in self.registry:
             return web.json_response({"ok": False, "error": "unknown_device"}, status=404)
@@ -263,6 +308,9 @@ class Relay:
         """Operator fetches a device's last screenshot (X-Api-Key via
         the middleware). 404 no_shot until the agent uploads one."""
         device_id = request.match_info.get("device_id") or ""
+        guest = request.get("guest")
+        if guest is not None and not guest_allows(guest, device_id):
+            return web.json_response({"error": "out_of_scope"}, status=403)
         path = os.path.join(SHOTS_DIR, device_id + ".jpg")
         if device_id not in self.registry or not os.path.exists(path):
             return web.json_response({"error": "no_shot"}, status=404)
@@ -368,20 +416,25 @@ class Relay:
 
 @web.middleware
 async def api_key_middleware(request, handler):
-    """HTTP API (/devices, /cmd) requires header X-Api-Key equal to the
-    RELAY_API_KEY env var. Fail closed: no key configured or no/wrong
-    header -> 401 with a generic error. The /ws agent path and
-    /admin/token are not handled here."""
+    """HTTP API auth. The master key (env RELAY_API_KEY) has full access,
+    including /admin/*. Scoped guest keys (guests.json, managed with
+    --new-guest / --revoke-guest) authenticate /devices, /cmd and
+    /api/shot/* only, and only within their device scope; handlers enforce
+    the scope via request["guest"] (None means master). Fail closed.
+    The /ws agent path and /admin/token are not handled here."""
     if request.path in ("/devices", "/cmd", "/admin/publish_update") \
             or request.path.startswith("/api/shot/"):
         master = os.environ.get("RELAY_API_KEY") or ""
-        guest = os.environ.get("RELAY_GUEST_KEY") or ""
         given = request.headers.get("X-Api-Key") or ""
-        ok = bool(master) and secrets.compare_digest(given, master)
-        if not ok and guest and request.path != "/admin/publish_update":
-            ok = secrets.compare_digest(given, guest)
-        if not ok:
+        if master and secrets.compare_digest(given, master):
+            request["guest"] = None
+            return await handler(request)
+        if request.path == "/admin/publish_update":
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        guest = find_guest(given)
+        if guest is None:
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        request["guest"] = guest
     return await handler(request)
 
 def make_app():
@@ -405,7 +458,40 @@ if __name__ == "__main__":
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--new-token", metavar="DEVICE_ID", help="generate token for device and exit")
+    ap.add_argument("--new-guest", metavar="NAME", help="create a scoped guest API key and exit")
+    ap.add_argument("--guest-devices", default="*", help="comma-separated device ids for --new-guest (default: *)")
+    ap.add_argument("--guest-days", type=int, default=0, help="expiry in days for --new-guest (0 = no expiry)")
+    ap.add_argument("--list-guests", action="store_true", help="list guest keys (names/scopes only) and exit")
+    ap.add_argument("--revoke-guest", metavar="NAME", help="revoke a guest key by name and exit")
     a = ap.parse_args()
+    if a.list_guests:
+        print(json.dumps([{k: g.get(k) for k in ("name", "devices", "expires_at", "revoked")}
+                          for g in load_guests()], indent=1))
+        sys.exit(0)
+    if a.revoke_guest:
+        guests = load_guests()
+        hit = False
+        for g in guests:
+            if g.get("name") == a.revoke_guest:
+                g["revoked"] = True; hit = True
+        save_guests(guests)
+        print(json.dumps({"revoked": a.revoke_guest, "found": hit}))
+        sys.exit(0)
+    if a.new_guest:
+        key = secrets.token_hex(24)
+        guests = load_guests()
+        guests.append({
+            "name": a.new_guest,
+            "sha256": hashlib.sha256(key.encode()).hexdigest(),
+            "devices": [d.strip() for d in a.guest_devices.split(",") if d.strip()],
+            "expires_at": (time.time() + a.guest_days * 86400) if a.guest_days else None,
+            "revoked": False,
+        })
+        save_guests(guests)
+        print(json.dumps({"guest": a.new_guest, "api_key": key,
+                          "devices": guests[-1]["devices"],
+                          "expires_at": guests[-1]["expires_at"]}))
+        sys.exit(0)
     if a.new_token:
         reg = load_registry()
         tok = secrets.token_urlsafe(24)

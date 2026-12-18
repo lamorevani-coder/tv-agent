@@ -221,7 +221,7 @@ JPEG (quality 70) и загружает байты на relay:
 
 ## 4. HTTP API relay (для клиентов)
 
-- Все запросы к HTTP API (`GET /devices`, `POST /cmd`) требуют заголовок `X-Api-Key`, сверяемый relay со значением env `RELAY_API_KEY`; нет или неверный ключ — `401 {"ok":false,"error":"unauthorized"}`.
+- Все запросы к HTTP API (`GET /devices`, `POST /cmd`) требуют заголовок `X-Api-Key`. Два класса ключей: **мастер-ключ** (env `RELAY_API_KEY`) — полный доступ, включая `/admin/*`; **гостевые ключи с областью действия** (`guests.json` рядом с реестром; в файле только sha256-хэши) — доступ лишь к перечисленным в ключе устройствам: `GET /devices` показывает только их, `POST /cmd` и `GET /api/shot/*` вне области отвечают `403 out_of_scope`, `/admin/*` гостю закрыт всегда. У гостевого ключа есть срок (`expires_at`) и отзыв. Управление: `relay.py --new-guest ИМЯ --guest-devices tv-1,tv-2 --guest-days 30`, `--list-guests`, `--revoke-guest ИМЯ`. Нет или неверный ключ — `401 {"ok":false,"error":"unauthorized"}`. Изоляция владельцев — не надстройка, а условие подключения второго дома: ключ одного дома не должен видеть чужие телевизоры даже в списке.
 - `GET /devices` →
   `{"devices":[{"device_id","name","model","online","last_seen","capabilities"}]}`
 - `POST /cmd` `{"device":"<device_id>","action":"volume.set","args":{"level":15}}`
