@@ -39,6 +39,7 @@ Run:  .venv/bin/python relay.py --port 8765
 """
 import argparse, asyncio, hashlib, json, os, secrets, sys, time, uuid
 from aiohttp import web
+from memory_gate import MemoryGate, error as memory_error
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(BASE, "devices.json")
@@ -175,6 +176,12 @@ class Relay:
     def __init__(self):
         self.registry = load_registry()          # device_id -> {name, model, token, last_seen}
         self.conns = {}                          # device_id -> ws
+        self.memory = MemoryGate()
+        self.guarded = set(os.environ.get("TV_MEMORY_REQUIRED", "").split(","))
+        config = os.path.join(BASE, "memory_required.json")
+        if os.path.exists(config):
+            with open(config) as f:
+                self.guarded.update(json.load(f))
         self.pending = {}                        # cmd id -> Future
 
     async def ws_handler(self, request):
@@ -224,8 +231,9 @@ class Relay:
                     except Exception:
                         pass
                 elif "id" in data and "ok" in data:
-                    fut = self.pending.pop(str(data["id"]), None)
-                    if fut and not fut.done(): fut.set_result(data)
+                    item = self.pending.get(str(data["id"]))
+                    if item and item[0] is ws and not item[1].done():
+                        item[1].set_result(data)
         finally:
             if device_id and self.conns.get(device_id) is ws:
                 del self.conns[device_id]
@@ -242,12 +250,19 @@ class Relay:
             out.append({"device_id": did, "name": e.get("name"), "model": e.get("model"),
                         "online": did in self.conns, "last_seen": e.get("last_seen"),
                         "capabilities": e.get("capabilities"), "profile": e.get("profile")})
+            if did in self.guarded:
+                out[-1]["memory_policy"] = {"required": True, "start": "knowledge.read",
+                    "header": "X-TV-Session", "finish": "knowledge.finish"}
         return web.json_response({"devices": out})
 
     async def cmd_handler(self, request):
         try: body = await request.json()
         except Exception: return web.json_response({"ok": False, "error": "bad_json"}, status=400)
-        device = body.get("device"); action = body.get("action"); args = body.get("args") or {}
+        if not isinstance(body, dict) or not isinstance(body.get("args", {}), dict):
+            return web.json_response({"ok": False, "error": "bad_command"}, status=400)
+        device, action, args = body.get("device"), body.get("action"), body.get("args", {})
+        if not isinstance(device,str) or not isinstance(action,str):
+            return web.json_response({"ok": False, "error": "bad_command"}, status=400)
         if not device or not action:
             return web.json_response({"ok": False, "error": "device_and_action_required"}, status=400)
         guest = request.get("guest")
@@ -258,17 +273,30 @@ class Relay:
             return web.json_response({"ok": False, "error": "unknown_device"}, status=404)
         if ws is None or ws.closed:
             return web.json_response({"ok": False, "error": "device_offline", "device": device})
+        async def send(name, params):
+            return await self.exchange(device, ws, name, params)
+        try:
+            if device in self.guarded:
+                return await self.memory.handle(request,device,ws,body,send)
+            return web.json_response(await send(action,args))
+        except asyncio.TimeoutError:
+            return web.json_response({"ok":False,"error":"agent_timeout"},status=504)
+        except ConnectionError:
+            return web.json_response({"ok":False,"error":"device_disconnected"},status=503)
+
+    async def exchange(self, device, ws, action, args):
+        if ws is not self.conns.get(device) or ws.closed:
+            raise ConnectionError()
         cid = uuid.uuid4().hex
         fut = asyncio.get_running_loop().create_future()
-        self.pending[cid] = fut
+        self.pending[cid] = (ws, fut)
         # update.check includes a full APK download on the agent side.
         timeout = UPDATE_CMD_TIMEOUT if action == "update.check" else CMD_TIMEOUT
         try:
             await ws.send_json({"id": cid, "action": action, "args": args})
             reply = await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError:
+        finally:
             self.pending.pop(cid, None)
-            return web.json_response({"ok": False, "error": "agent_timeout"}, status=504)
         # Live profile sync: a device.state reply carries the agent's full
         # current self-report, so rebuild the stored profile from it. The
         # hello-time profile otherwise goes stale whenever device state
@@ -282,7 +310,7 @@ class Relay:
                     entry["capabilities"] = caps
                     entry["profile"] = build_profile(caps)
                     save_registry(self.registry)
-        return web.json_response(reply)
+        return reply
 
     # ---------- self-update ----------
 
@@ -440,6 +468,10 @@ class Relay:
         guest = request.get("guest")
         if guest is not None and not guest_allows(guest, device_id):
             return web.json_response({"error": "out_of_scope"}, status=403)
+        if device_id in self.guarded and not self.memory.valid(
+                device_id, request.headers.get("X-Api-Key",""),
+                request.headers.get("X-TV-Session"), self.conns.get(device_id)):
+            return memory_error("knowledge_read_required",next_action="knowledge.read")
         path = os.path.join(SHOTS_DIR, device_id + ".jpg")
         if device_id not in self.registry or not os.path.exists(path):
             return web.json_response({"error": "no_shot"}, status=404)
