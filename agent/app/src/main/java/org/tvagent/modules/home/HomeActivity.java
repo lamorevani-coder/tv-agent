@@ -498,6 +498,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         return a != null && a.active && a.enabled() && !a.isFinishing();
     }
 
+    // A resumed activity can still be covered by the system dream.
+    static boolean focused() {
+        HomeActivity a = foreground.get();
+        return a != null && visible() && a.hasWindowFocus();
+    }
+
     /** AgentService already routes module calls on the main looper. No synthetic
      * key injection into other apps. Both input paths use the same local cursor. */
     static JSONObject move(String direction) throws Exception {
