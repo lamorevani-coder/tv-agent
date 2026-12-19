@@ -36,9 +36,9 @@ import java.util.Set;
  *  Home key is never intercepted and home.show is refused. */
 public class HomeModule implements TvModule {
 
-    private static final String PREFS = "module_home";
-    private static final String KEY_ENABLED = "enabled";
-    private static final String KEY_LAYOUT = "layout_json";
+    static final String PREFS = "module_home";
+    static final String KEY_ENABLED = "enabled";
+    static final String KEY_LAYOUT = "layout_json";
 
     private final Context ctx;
 
@@ -48,36 +48,25 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.1.7"; }
+    @Override public String version() { return "0.2.0"; }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.
-    private static final String KEY_KEYS_SEEN = "diag_keys_seen";
     private static final String KEY_HOME_KEYS = "diag_home_keys";
     private static final String KEY_BOUNCES = "diag_bounces";
-    private static final String KEY_LAST_KEY = "diag_last_key";
+    private final java.util.concurrent.atomic.AtomicInteger seen = new java.util.concurrent.atomic.AtomicInteger();
     private static final String KEY_DIALOG_HOME = "diag_dialog_home";
     private static final String KEY_DIALOG_REG = "diag_dialog_reg";
 
-    /** The system path, not a race: when the user presses Home, the
-     *  window manager broadcasts ACTION_CLOSE_SYSTEM_DIALOGS with
-     *  reason "homekey" as part of the press handling itself — before
-     *  the default home activity is started. A launcher that listens
-     *  for it launches from inside the system's own sequence instead
-     *  of chasing the system launcher afterwards. This is the
-     *  mechanism a working third-party launcher (ATV Launcher Pro,
-     *  live-proven on this TV) can use that needs no role, no default
-     *  record and no ADB. Runtime-registered: manifest receivers do
-     *  not receive this broadcast. Inert while the module is disabled:
-     *  the receiver checks enabled() before acting, exactly like the
-     *  key filter's diagnostics path. */
+    // Some firmware sends reason=homekey without delivering a key event.
+    // This is a best-effort signal, not proof of a physical button press.
     private final BroadcastReceiver dialogReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent intent) {
             if (!Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(intent.getAction())) return;
             if (!"homekey".equals(intent.getStringExtra("reason"))) return;
             if (!enabled()) return;
             bump(KEY_DIALOG_HOME);
-            launchHome(ctx);
+            redirect();
         }
     };
     private boolean dialogRegistered = false;
@@ -112,10 +101,10 @@ public class HomeModule implements TvModule {
             return r;
         }
         SharedPreferences dp = prefs();
-        r.put("diag_keys_seen", dp.getInt(KEY_KEYS_SEEN, 0));
+        r.put("diag_keys_seen", seen.get());
         r.put("diag_home_keys", dp.getInt(KEY_HOME_KEYS, 0));
         r.put("diag_bounces", dp.getInt(KEY_BOUNCES, 0));
-        r.put("diag_last_key", dp.getString(KEY_LAST_KEY, ""));
+        r.put("diag_last_key", "");
         r.put("diag_dialog_home", dp.getInt(KEY_DIALOG_HOME, 0));
         r.put("diag_dialog_reg", dp.getInt(KEY_DIALOG_REG, 0));
         RoleManager rm = (RoleManager) ctx.getSystemService(Context.ROLE_SERVICE);
@@ -152,10 +141,13 @@ public class HomeModule implements TvModule {
             case "home.status": {
                 JSONObject r = roleState();
                 r.put("enabled", enabled());
+                r.put("foreground", HomeActivity.visible());
+                r.put("local_pins", prefs().contains("local_pins"));
                 r.put("has_layout", layoutJson() != null);
                 return r;
             }
             case "home.request_role": {
+                if (!enabled()) throw new Exception("module_error: home_disabled");
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
                     throw new Exception("module_error: role_unsupported_android");
                 RoleManager rm = (RoleManager) ctx.getSystemService(Context.ROLE_SERVICE);
@@ -176,8 +168,14 @@ public class HomeModule implements TvModule {
                 return new JSONObject().put("enabled", true);
             }
             case "home.disable": {
+                consumedHome = false;
+                lastRedirect = -1;
                 prefs().edit().putBoolean(KEY_ENABLED, false).apply();
                 return new JSONObject().put("enabled", false);
+            }
+            case "home.move": {
+                if (!enabled()) throw new Exception("module_error: home_disabled");
+                return HomeActivity.move(args.optString("direction", ""));
             }
             case "home.show": {
                 if (!enabled()) throw new Exception("module_error: home_disabled");
@@ -187,9 +185,10 @@ public class HomeModule implements TvModule {
             case "home.set_layout": {
                 JSONObject layout = args.optJSONObject("layout");
                 if (layout == null) throw new Exception("module_error: missing_layout");
+                int bytes = HomeLayout.validate(layout);
                 prefs().edit().putString(KEY_LAYOUT, layout.toString()).apply();
                 return new JSONObject().put("stored", true)
-                        .put("bytes", layout.toString().length());
+                        .put("bytes", bytes);
             }
             case "home.get_layout": {
                 String s = layoutJson();
@@ -208,58 +207,61 @@ public class HomeModule implements TvModule {
      *  action) never reaches this path, exactly as measured live with
      *  ATV Launcher's redirect on 2026-12-19. */
     @Override public boolean onKeyEvent(KeyEvent event) {
-        // Diagnostics first: count every key the filter delivers, so a
-        // silent path is distinguishable from a dead one.
-        bump(KEY_KEYS_SEEN);
-        prefs().edit().putString(KEY_LAST_KEY,
-                event.getKeyCode() + "/" + event.getAction()).apply();
-        if (!enabled()) return false;
-        if (event.getKeyCode() == KeyEvent.KEYCODE_HOME
-                && event.getAction() == KeyEvent.ACTION_DOWN
-                && event.getRepeatCount() == 0) {
+        if (!enabled()) { consumedHome = false; return false; }
+        seen.incrementAndGet();
+        if (event.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            if (!redirect()) return false;
             bump(KEY_HOME_KEYS);
-            launchHome(ctx);
-            return true;
+            consumedHome = true;
         }
-        return false;
+        boolean consumed = consumedHome;
+        if (event.getAction() == KeyEvent.ACTION_UP) consumedHome = false;
+        return consumed;
+    }
+
+    private boolean consumedHome;
+    private static final long COALESCE_MS = 450;
+    private long lastRedirect = -1;
+    // A single press can arrive through the key filter, a system broadcast
+    // and a foreground change. Suppress only near-simultaneous duplicates.
+    private boolean redirect() {
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (lastRedirect >= 0 && now - lastRedirect < COALESCE_MS) return true;
+        try {
+            launchHome(ctx);
+            lastRedirect = now;
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
     }
 
     private Set<String> systemHomePackages;
-    private long lastBounceMs = 0;
+    private long cachedAt;
 
-    /** The reliable path on Google TV (live lesson, 2026-12-19): the
-     *  HOME key event itself never reached onKeyEvent on the TCL —
-     *  the press landed on the Google TV launcher — while window-state
-     *  events reach this service dependably (they drive the core's
-     *  foreground tracking). So the module bounces: whenever a system
-     *  home package (any MAIN/HOME handler that is not us) becomes
-     *  foreground, our home screen takes the foreground instead. This
-     *  is almost certainly what ATV Launcher's "redirect" does too.
-     *  Debounced, and never triggered by our own package. */
+    // Only redirect system launchers. Never treat a third-party HOME
+    // candidate as a factory surface or consume events when disabled.
     @Override public boolean onWindowForeground(String pkg) {
         if (!enabled() || pkg == null) return false;
         if (pkg.equals(ctx.getPackageName())) return false;
         if (!systemHomePackages().contains(pkg)) return false;
-        // Self-calibration: once the key path has delivered even one
-        // real Home press, it is the mechanism — the bounce stands
-        // down and the visible switch disappears with it.
-        if (prefs().getInt(KEY_HOME_KEYS, 0) > 0) return false;
-        long now = System.currentTimeMillis();
-        if (now - lastBounceMs < 1500) return false;
-        lastBounceMs = now;
+        if (lastRedirect >= 0 && android.os.SystemClock.elapsedRealtime() - lastRedirect < COALESCE_MS) return false;
+        if (!redirect()) return false;
         bump(KEY_BOUNCES);
-        launchHome(ctx);
         return true;
     }
 
     private Set<String> systemHomePackages() {
-        if (systemHomePackages != null) return systemHomePackages;
+        long now = android.os.SystemClock.elapsedRealtime();
+        if (systemHomePackages != null && now - cachedAt < 60000) return systemHomePackages;
+        cachedAt = now;
         Set<String> out = new HashSet<>();
         try {
             Intent q = new Intent(Intent.ACTION_MAIN);
             q.addCategory(Intent.CATEGORY_HOME);
             List<ResolveInfo> rs = ctx.getPackageManager()
-                    .queryIntentActivities(q, PackageManager.MATCH_ALL);
+                    .queryIntentActivities(q, PackageManager.MATCH_SYSTEM_ONLY);
             for (ResolveInfo ri : rs) {
                 if (ri.activityInfo != null) out.add(ri.activityInfo.packageName);
             }

@@ -26,8 +26,8 @@ public final class BuildConfig {
     public static final boolean DEBUG = true;
     public static final String APPLICATION_ID = "org.tvagent";
     public static final String BUILD_TYPE = "debug";
-    public static final int VERSION_CODE = 25;
-    public static final String VERSION_NAME = "0.2.22";
+    public static final int VERSION_CODE = 26;
+    public static final String VERSION_NAME = "0.2.23";
     public static final String DEFAULT_RELAY_URL = "$TV1_RELAY_URL";
     public static final String DEFAULT_TOKEN = "$TV1_TOKEN";
     public static final String DEFAULT_DEVICE_ID = "$TV1_DEVICE_ID";
@@ -40,7 +40,7 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<ma
 $BT/aapt2 compile --dir app/src/main/res -o build/manual/compiled/res.zip
 $BT/aapt2 link -o build/manual/base.apk -I "$AJAR" --manifest build/manual/AndroidManifest.xml \
     --java build/manual/gen --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 25 --version-name 0.2.22 build/manual/compiled/res.zip
+    --version-code 26 --version-name 0.2.23 build/manual/compiled/res.zip
 find app/src/main/java build/manual/gen -name "*.java" > build/manual/sources.txt
 javac -encoding UTF-8 -source 17 -target 17 -cp "$CP" -d build/manual/classes @build/manual/sources.txt
 jar cf build/manual/classes.jar -C build/manual/classes .
