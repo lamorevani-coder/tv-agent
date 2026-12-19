@@ -14,9 +14,14 @@ import org.tvagent.modules.ModuleRegistry;
 public class TvAccessibilityService extends AccessibilityService {
     public static volatile TvAccessibilityService instance;
     public static volatile String foregroundPackage = null;
+    /** Wall-clock moment the system last bound this service (0 =
+     *  never in this process). A11yHealth reports it so the relay can
+     *  tell "enabled in Settings" apart from "actually bound". */
+    public static volatile long connectedAtMs = 0;
 
     @Override public void onServiceConnected() {
         instance = this;
+        connectedAtMs = System.currentTimeMillis();
         // This service may be the first component up in a fresh process;
         // the module registry must not depend on AgentService's timing.
         ModuleRegistry.init(this);
@@ -36,6 +41,10 @@ public class TvAccessibilityService extends AccessibilityService {
         return super.onKeyEvent(event);
     }
     @Override public void onInterrupt() { }
+    @Override public boolean onUnbind(android.content.Intent intent) {
+        if (instance == this) instance = null;
+        return super.onUnbind(intent);
+    }
     @Override public void onDestroy() { if (instance == this) instance = null; super.onDestroy(); }
 
     public boolean globalAction(int action) { return performGlobalAction(action); }

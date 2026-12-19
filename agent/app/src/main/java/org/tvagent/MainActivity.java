@@ -167,7 +167,18 @@ public class MainActivity extends Activity {
           .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
         try {
             JSONObject caps = Capabilities.collect(this);
-            sb.append("Accessibility включён: ").append(caps.optBoolean("accessibility_enabled")).append('\n');
+            JSONObject a11y = caps.optJSONObject("a11y");
+            if (a11y != null) {
+                sb.append("Accessibility: разрешение ").append(a11y.optBoolean("secure_enabled") ? "есть" : "НЕТ")
+                  .append(" · служба ").append(a11y.optBoolean("service_connected") ? "подключена" : "НЕ подключена")
+                  .append(" · управление ").append(a11y.optBoolean("control_ok") ? "работает" : "НЕ работает").append('\n');
+            } else {
+                sb.append("Accessibility включён: ").append(caps.optBoolean("accessibility_enabled")).append('\n');
+            }
+            JSONObject rec = caps.optJSONObject("a11y_recovery");
+            if (rec != null && !"recovered".equals(rec.optString("status"))) {
+                sb.append("Восстановление после обновления: ").append(rec.optString("status")).append('\n');
+            }
             sb.append("Запускаемых приложений: ").append(caps.optJSONArray("launchable_apps") != null
                     ? caps.getJSONArray("launchable_apps").length() : 0);
         } catch (Exception ignored) { }

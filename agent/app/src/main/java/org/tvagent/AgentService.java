@@ -63,6 +63,9 @@ public class AgentService extends Service {
         super.onCreate();
         instance = this;
         ModuleRegistry.init(getApplicationContext());
+        // Post-update a11y watch (0.2.25): the receiver starts it too;
+        // this covers a service restart that reaches us first.
+        A11yHealth.maybeStartWatch(getApplicationContext());
         client = new OkHttpClient.Builder().pingInterval(30, TimeUnit.SECONDS).build();
         startForeground(1, notification("connecting"));
         connect();

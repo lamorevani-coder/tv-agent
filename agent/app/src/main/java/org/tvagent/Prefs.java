@@ -70,4 +70,58 @@ public final class Prefs {
             .remove(K_PENDING_APK).remove(K_PENDING_SHA)
             .apply();
     }
+
+    // ---- accessibility post-update watch (0.2.25) ----
+    // Baseline health snapshot taken when the installer is raised,
+    // plus the watch's progress, so the NEW build can measure and
+    // report how accessibility survived its own replacement.
+    private static final String K_A11Y_PRE      = "a11y_watch_pre";
+    private static final String K_A11Y_FOR      = "a11y_watch_for_code";
+    private static final String K_A11Y_ARMED    = "a11y_watch_armed_at";
+    private static final String K_A11Y_LAST     = "a11y_watch_last";
+    private static final String K_A11Y_STATUS   = "a11y_watch_status";
+    private static final String K_A11Y_FINISHED = "a11y_watch_finished_at";
+
+    public static void saveA11yWatch(Context ctx, String preJson, int forCode, long armedAt) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(K_A11Y_PRE, preJson == null ? "" : preJson)
+            .putInt(K_A11Y_FOR, forCode)
+            .putLong(K_A11Y_ARMED, armedAt)
+            .putString(K_A11Y_LAST, "")
+            .putString(K_A11Y_STATUS, "armed")
+            .putLong(K_A11Y_FINISHED, 0)
+            .apply();
+    }
+
+    public static void recordA11yCheck(Context ctx, String lastJson, String status, long finishedAt) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(K_A11Y_LAST, lastJson == null ? "" : lastJson)
+            .putString(K_A11Y_STATUS, status == null ? "" : status)
+            .putLong(K_A11Y_FINISHED, finishedAt)
+            .apply();
+    }
+
+    public static String a11yWatchPre(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_A11Y_PRE, "");
+    }
+
+    public static int a11yWatchForCode(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getInt(K_A11Y_FOR, 0);
+    }
+
+    public static long a11yWatchArmedAt(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong(K_A11Y_ARMED, 0);
+    }
+
+    public static String a11yWatchLast(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_A11Y_LAST, "");
+    }
+
+    public static String a11yWatchStatus(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_A11Y_STATUS, "");
+    }
+
+    public static long a11yWatchFinishedAt(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong(K_A11Y_FINISHED, 0);
+    }
 }

@@ -280,6 +280,11 @@ public class Updater {
      *  may or should bypass. */
     public static boolean launchInstaller(Context from) {
         try {
+            // The install kills this process: snapshot the a11y health
+            // NOW and arm the post-update watch, so the new build can
+            // measure what the replacement did to the binding (0.2.25).
+            int pending = Prefs.pendingUpdateCode(from);
+            if (pending > BuildConfig.VERSION_CODE) A11yHealth.armWatch(from, pending);
             Uri uri = Uri.parse("content://" + UpdateProvider.AUTHORITY + "/" + UpdateProvider.APK_NAME);
             Intent i = new Intent(Intent.ACTION_VIEW);
             i.setDataAndType(uri, "application/vnd.android.package-archive");

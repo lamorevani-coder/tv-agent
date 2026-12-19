@@ -1,6 +1,5 @@
 package org.tvagent;
 
-import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -9,7 +8,6 @@ import android.media.AudioManager;
 import android.os.Build;
 import android.util.DisplayMetrics;
 import android.view.WindowManager;
-import android.view.accessibility.AccessibilityManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -43,6 +41,9 @@ public final class Capabilities {
 
             caps.put("launchable_apps", new JSONArray(launchableApps(ctx)));
             caps.put("accessibility_enabled", isOurAccessibilityEnabled(ctx));
+            caps.put("a11y", A11yHealth.snapshot(ctx));
+            JSONObject recovery = A11yHealth.recoveryReport(ctx);
+            if (recovery != null) caps.put("a11y_recovery", recovery);
             caps.put("audio_streams", new JSONArray(audioStreams(ctx)));
 
             // Raw facts only (processor / shell / interface) — interpretation is the server's job.
@@ -92,14 +93,13 @@ public final class Capabilities {
         return out;
     }
 
+    /** "Enabled" in the owner's sense: granted in Settings OR the
+     *  service is bound right now. The pre-0.2.25 implementation
+     *  compared the long component name with getId()'s short
+     *  flattened form and silently degraded to the instance check;
+     *  the exact three facts live in A11yHealth / the "a11y" field. */
     static boolean isOurAccessibilityEnabled(Context ctx) {
-        AccessibilityManager am = (AccessibilityManager) ctx.getSystemService(Context.ACCESSIBILITY_SERVICE);
-        if (am == null) return false;
-        String ours = ctx.getPackageName() + "/" + TvAccessibilityService.class.getName();
-        for (AccessibilityServiceInfo info : am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
-            if (info.getId() != null && info.getId().equals(ours)) return true;
-        }
-        return TvAccessibilityService.instance != null;
+        return A11yHealth.secureEnabled(ctx) || TvAccessibilityService.instance != null;
     }
 
     static List<String> audioStreams(Context ctx) {
