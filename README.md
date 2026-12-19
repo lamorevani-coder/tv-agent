@@ -52,12 +52,33 @@ built-in player, UI navigation and screenshots; a second, independent agent
 connected with only a written brief and drove a third-party app end-to-end
 on its first attempt.
 
-Agent version: **0.2.14** (protocol v1, additive). The TV's experience
+Agent version: **0.2.22** (protocol v1, additive). The TV's experience
 file (`knowledge.md`) lives on the TV itself, inside the agent app —
 agents read it before driving the device and append what they learn;
 for guarded devices the relay enforces the read as a technical
 condition of control (HTTP 428 without a session), for master and
 guest keys alike.
+
+## Modules and EnterCord Home
+
+The agent core is frozen and product-ignorant; every product surface
+is a **module** behind the contract in `agent/MODULES.md` — its own
+action namespace, its own persisted state, server-pushed DATA (never
+code), disable-able by the owner at any time. Module №1 is the
+built-in player; module №2 is **EnterCord Home**
+(`agent/app/src/main/java/org/tvagent/modules/home/`), a launcher
+with a live-clock header, continue-watching and pinned rows, a full
+app grid with real icons and an unmissable focus highlight.
+
+On the reference device (TCL 85C735, Google TV / Android 11) the
+physical Home button is taken systemically, with no ADB, no default
+record and no role grant: the window manager broadcasts
+`ACTION_CLOSE_SYSTEM_DIALOGS` with reason `homekey` as part of the
+Home press, before the stock launcher starts, and the module starts
+its home screen from inside that sequence. The full measured story —
+role held but ignored by the button pipeline, the stock launcher's
+app page reporting "no defaults set", the key-interception and
+bounce fallbacks — is in the module's source comments.
 
 ## Layout
 

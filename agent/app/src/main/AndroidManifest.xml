@@ -63,6 +63,31 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
 
+        <!-- Module "home" (EnterCord Home, v0.2.15): the agent's own
+             launcher surface. MAIN + HOME makes it eligible as the
+             default home app where the system offers the choice; on
+             Google TV builds that reserve the role, the module's
+             accessibility key interception opens it on the physical
+             Home press instead. -->
+        <activity android:name=".modules.home.HomeActivity" android:exported="true"
+            android:screenOrientation="landscape"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Module "home" trampoline: raises the ROLE_HOME system
+             dialog via startActivityForResult and records the outcome.
+             Invisible, unexported, leaves no history. -->
+        <activity android:name=".modules.home.RoleRequestActivity" android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service android:name=".AgentService" android:exported="false"
             android:foregroundServiceType="dataSync" />
 

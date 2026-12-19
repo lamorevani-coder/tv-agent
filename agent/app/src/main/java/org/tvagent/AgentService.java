@@ -18,6 +18,7 @@ import android.view.KeyEvent;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.tvagent.modules.ModuleRegistry;
 
 import java.util.concurrent.TimeUnit;
 
@@ -61,6 +62,7 @@ public class AgentService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         instance = this;
+        ModuleRegistry.init(getApplicationContext());
         client = new OkHttpClient.Builder().pingInterval(30, TimeUnit.SECONDS).build();
         startForeground(1, notification("connecting"));
         connect();
@@ -338,6 +340,7 @@ public class AgentService extends Service {
                     st.put("payload_version", payloadVersion);
                     st.put("agent_version_code", BuildConfig.VERSION_CODE);
                     st.put("agent_version_name", BuildConfig.VERSION_NAME);
+                    st.put("modules", ModuleRegistry.describe());
                     st.put("capabilities", Capabilities.collect(this));
                     return ok(r, st);
                 }
@@ -364,8 +367,13 @@ public class AgentService extends Service {
                 case "key.dpad":
                 case "input.text":
                     return err(r, "not_implemented_stage2");
-                default:
+                default: {
+                    // Modules own their namespaces ("<id>.*"); the core
+                    // routes and stays ignorant of what a module does.
+                    JSONObject modResult = ModuleRegistry.handle(this, action, args);
+                    if (modResult != null) return ok(r, modResult);
                     return err(r, "unknown_action");
+                }
             }
         } catch (Exception e) {
             try { r.put("ok", false); r.put("error", "agent_error: " + e.getMessage()); } catch (Exception ignored) {}
