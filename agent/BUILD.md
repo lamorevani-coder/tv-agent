@@ -1,6 +1,6 @@
 # TV Agent APK — сборка
 
-## 0.2.23 · EnterCord Home 0.2.0
+## 0.2.24 · EnterCord Home 0.2.1
 
 В каталоге `agent` с Android SDK 34 выполните
 

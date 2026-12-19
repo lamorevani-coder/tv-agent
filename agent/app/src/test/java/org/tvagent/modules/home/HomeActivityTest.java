@@ -50,7 +50,10 @@ public class HomeActivityTest {
             ri.nonLocalizedLabel = info.nonLocalizedLabel;
             ri.filter = new IntentFilter(Intent.ACTION_MAIN);
             ri.filter.addCategory(Intent.CATEGORY_LAUNCHER);
-            pm.addResolveInfoForIntent(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),ri);
+            Intent launch = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            pm.addResolveInfoForIntent(launch,ri);
+            // Launch resolves the same category constrained to one package.
+            pm.addResolveInfoForIntent(new Intent(launch).setPackage(p.packageName),ri);
         }
         context.getSharedPreferences(HomeModule.PREFS,0).edit().clear()
                 .putBoolean(HomeModule.KEY_ENABLED,true)
@@ -148,6 +151,95 @@ public class HomeActivityTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertTrue(a.isFinishing());
             assertFalse(HomeActivity.visible());
+        }
+    }
+
+    private static android.view.ViewGroup layers(View root) {
+        return (android.view.ViewGroup)((android.view.ViewGroup)root).getChildAt(0);
+    }
+
+    @Test public void ambientEatsWakePressAndPreservesFocusedApp() throws Exception {
+        seed(RuntimeEnvironment.getApplication());
+        try (var controller = Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a = controller.get();
+            View root = ready(a);
+            View panel = layers(root).getChildAt(3);
+            press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            press(a,KeyEvent.KEYCODE_0);
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                    panel.getImportantForAccessibility());
+            press(a,KeyEvent.KEYCODE_DPAD_CENTER);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            assertEquals("0:1",root.findFocus().getTag());
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO,panel.getImportantForAccessibility());
+            press(a,KeyEvent.KEYCODE_DPAD_UP);
+            press(a,KeyEvent.KEYCODE_DPAD_UP);
+            press(a,KeyEvent.KEYCODE_3);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            assertEquals("Поиск", ((TextView)root.findFocus()).getText().toString());
+            press(a,KeyEvent.KEYCODE_DPAD_DOWN);
+            assertEquals("0:1",root.findFocus().getTag());
+        }
+    }
+
+    @Test public void snowStopsOnPauseAndUnderDialogs() throws Exception {
+        seed(RuntimeEnvironment.getApplication());
+        try (var controller = Robolectric.buildActivity(HomeActivity.class).setup()) {
+            Snowfall snow = (Snowfall)layers(ready(controller.get())).getChildAt(2);
+            snow.onVisibilityAggregated(true);
+            snow.onWindowFocusChanged(true);
+            assertTrue(snow.animating());
+            snow.onWindowFocusChanged(false);
+            assertFalse(snow.animating());
+            snow.onWindowFocusChanged(true);
+            snow.setMode(Snowfall.STILL);
+            assertFalse(snow.animating());
+            snow.setMode(Snowfall.HEAVY);
+            assertTrue(snow.animating());
+            controller.pause();
+            assertFalse(snow.animating());
+        }
+    }
+
+    @Test public void wallpaperChoicePersists() throws Exception {
+        seed(RuntimeEnvironment.getApplication());
+        try (var controller = Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a = controller.get();
+            View root = ready(a);
+            press(a,KeyEvent.KEYCODE_DPAD_UP);
+            for (int i=0;i<3;i++) press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertEquals("Обои",((TextView)root.findFocus()).getText().toString());
+            root.findFocus().performClick();
+            var dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+            dialog.getListView().performItemClick(null, Snowfall.DUSK, 3);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(Snowfall.DUSK,a.getSharedPreferences(HomeModule.PREFS,0).getInt("wallpaper",-1));
+            assertEquals(View.VISIBLE,layers(root).getChildAt(0).getVisibility());
+            assertEquals(View.GONE,layers(root).getChildAt(1).getVisibility());
+            controller.recreate();
+            assertEquals(View.VISIBLE,layers(ready(controller.get())).getChildAt(0).getVisibility());
+        }
+    }
+
+    @Test public void digitUsesVisibleFavoriteOrderWithoutRepeating() throws Exception {
+        Context c = RuntimeEnvironment.getApplication();
+        seed(c);
+        c.getSharedPreferences(HomeModule.PREFS,0).edit()
+                .putString("local_pins","['demo.app3','demo.app1']").commit();
+        try (var controller = Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a = controller.get();
+            ready(a);
+            assertNotNull("Fixture must be launchable by package",
+                    a.getPackageManager().getLaunchIntentForPackage("demo.app3"));
+            press(a,KeyEvent.KEYCODE_9);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_1));
+            a.dispatchKeyEvent(new KeyEvent(1,2,KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_1,1));
+            a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_1));
+            Intent start = Shadows.shadowOf(a).getNextStartedActivity();
+            assertNotNull(start);
+            assertEquals("demo.app3",start.getComponent().getPackageName());
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
         }
     }
 }
