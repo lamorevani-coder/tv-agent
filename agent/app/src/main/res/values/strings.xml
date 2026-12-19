@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="home_enable">Включить EnterCord Home</string>
+    <string name="home_open">Открыть EnterCord Home</string>
+    <string name="home_open_failed">Не удалось открыть EnterCord Home. Попробуйте ещё раз.</string>
     <string name="accessibility_desc">TV Agent: allows a home relay to send remote-control commands (home, back, screen off) to this TV.</string>
 </resources>

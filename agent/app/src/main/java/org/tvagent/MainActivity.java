@@ -32,6 +32,7 @@ public class MainActivity extends Activity {
     private ImageView pairQr;
     private Pairing pairing;
     private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Runnable refresh = this::refreshLoop;
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -83,7 +84,6 @@ public class MainActivity extends Activity {
         }
 
         startAgentService();
-        refreshLoop();
 
         // First launch of a clean build: no device token yet — greet
         // the owner with a pairing session (code + QR panel) instead of
@@ -142,10 +142,13 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         inForeground = true;
+        refreshLoop();
     }
 
     @Override protected void onPause() {
         inForeground = false;
+        // Do not keep scanning apps every second behind a newly opened screen.
+        ui.removeCallbacks(refresh);
         super.onPause();
     }
 
@@ -156,7 +159,7 @@ public class MainActivity extends Activity {
     }
 
     private void refreshLoop() {
-        ui.postDelayed(this::refreshLoop, 1000);
+        ui.postDelayed(refresh, 1000);
         Prefs p = Prefs.load(this);
         StringBuilder sb = new StringBuilder();
         sb.append("Соединение: ").append(AgentService.status).append('\n');
