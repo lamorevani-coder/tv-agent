@@ -48,7 +48,7 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.0"; }
+    @Override public String version() { return "0.2.1"; }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.

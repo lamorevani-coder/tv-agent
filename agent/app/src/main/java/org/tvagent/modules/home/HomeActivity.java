@@ -6,6 +6,9 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import org.tvagent.R;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -53,7 +56,15 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private HomeGrid grid = new HomeGrid();
     private final List<TextView> tools = new ArrayList<>();
     private final List<View> cells = new ArrayList<>();
-    private FrameLayout stage, shelves;
+    private static final String SCENE = "wallpaper";
+    private FrameLayout root, stage, shelves;
+    private Snowfall snow;
+    private ImageView landscape;
+    private Horizon dusk;
+    private Bitmap lake;
+    private boolean decoding, ambient;
+    private int wakeKey = KeyEvent.KEYCODE_UNKNOWN;
+    private int mode;
     private TextView brand, title, subtitle, guide;
     private String filter = "", wanted, section, beforeSearch, beforeSection;
     private int scan, tool;
@@ -70,11 +81,25 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         wanted = prefs.getString(FOCUS, "");
         section = prefs.getString(SECTION, "");
         getWindow().setBackgroundDrawableResource(android.R.color.black);
+        mode = prefs.getInt(SCENE, Snowfall.LIGHT);
+        if (mode < Snowfall.LIGHT || mode > Snowfall.DUSK) mode = Snowfall.LIGHT;
+        root = frame();
+        root.setBackgroundColor(0xff08152b);
+        dusk = new Horizon(this);
+        landscape = new ImageView(this);
+        landscape.setScaleType(ImageView.ScaleType.FIT_XY);
+        landscape.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        snow = new Snowfall(this);
         stage = frame();
+        root.addView(dusk,MATCH,MATCH);
+        root.addView(landscape,MATCH,MATCH);
+        root.addView(snow,MATCH,MATCH);
+        root.addView(stage,MATCH,MATCH);
+        applyScene();
         // Lay out a usable first frame immediately. Adjust for actual insets on resize.
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         resize(metrics.widthPixels, metrics.heightPixels);
-        setContentView(stage);
+        setContentView(root);
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             if (r-l != Math.round(sx*960) || b-t != Math.round(sy*540))
                 stage.post(() -> {
@@ -98,6 +123,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (source == null) return;
         if (!enabled()) { exitToSystem(); return; }
         active = true;
+        snow.setResumed(true);
         foreground = new WeakReference<>(this);
         prefs.registerOnSharedPreferenceChangeListener(this);
         if (sx > 0 && loaded) refresh();
@@ -118,10 +144,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             } catch (RuntimeException error) {
                 runOnUiThread(() -> {
                     if (active && scan == request) {
-                    loaded = true;
-                    if (sx > 0) refresh();
-                    message("Не удалось загрузить список приложений");
-                }
+                        loaded = true;
+                        if (sx > 0) refresh();
+                        message("Не удалось загрузить список приложений");
+                    }
                 });
             }
         });
@@ -129,6 +155,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override protected void onPause() {
         active = false;
+        if (snow != null) snow.setResumed(false);
+        if (ambient) setAmbient(false);
+        wakeKey = KeyEvent.KEYCODE_UNKNOWN;
         if (foreground.get() == this) foreground.clear();
         prefs.unregisterOnSharedPreferenceChangeListener(this);
         if (wanted != null && filter.isEmpty() && loaded)
@@ -196,7 +225,15 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         updating = true;
         stage.removeAllViews();
         tools.clear();
-        stage.addView(new Horizon(this),MATCH,MATCH);
+        // Darken only behind controls. The snow and artwork remain independent.
+        View veil = new View(this);
+        veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{0x40020d20,0x08081021,0x32031329,0x6a061228,0x9804091c}));
+        stage.addView(veil,MATCH,MATCH);
+        View shade = new View(this);
+        shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0x8c030b1d,0x4106172f,0x0004142d}));
+        put(stage,shade,0,0,590,540);
         // Three strokes of the EnterCord monogram.
         for (int i=0; i<3; i++) {
             View bar = new View(this);
@@ -204,12 +241,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             put(stage,bar,LEFT,30+8*i,i == 1 ? 15 : 22,5);
         }
         brand = text("",19,WHITE,true);
-        put(stage,brand,81,20,325,40);
-        addTool("Поиск", 457, 92, this::search);
-        addTool("Настройки", 557, 120, () -> open(new Intent(Settings.ACTION_SETTINGS)));
-        addTool("Система", 685, 108, this::systemMenu);
+        put(stage,brand,81,20,196,40);
+        addTool("Поиск", 294, 83, this::search);
+        addTool("Настройки", 385, 115, () -> open(new Intent(Settings.ACTION_SETTINGS)));
+        addTool("Система", 508, 99, this::systemMenu);
+        addTool("Обои", 615, 79, this::wallpapers);
         TextClock clock = new TextClock(this);
         style(clock,23,WHITE,true);
+        clock.setShadowLayer(px(4),0,px(1),0xff000513);
         clock.setFormat12Hour("h:mm a");
         clock.setFormat24Hour("HH:mm");
         clock.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
@@ -232,6 +271,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 TypedValue.COMPLEX_UNIT_PX);
         put(stage,title,LEFT,108,486,58);
         subtitle = text("",16,SOFT,false);
+        subtitle.setShadowLayer(px(2),0,px(1),0xff000413);
         put(stage,subtitle,LEFT,168,470,27);
         shelves = frame();
         stage.addView(shelves,MATCH,MATCH);
@@ -314,8 +354,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 if (catalog && r==grid.first && r+1<rows.size()) last += rows.get(r+1).items.size();
                 TextView count = text(last == total && base + grid.start(r)==0 ? ""+total :
                         (base + grid.start(r)+1)+"–"+last+"  /  "+total,14,SOFT,true);
-                count.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
-                put(shelves,count,752,y,160,30);
+                count.setGravity(Gravity.CENTER);
+                count.setBackground(surface(0xa907182e,0xbe0a152a,11,false));
+                int badgeWidth = Math.max(34, 20 + (int)Math.ceil(count.getPaint().measureText(
+                        count.getText().toString()) / sx));
+                put(shelves,count,LEFT+SPAN-badgeWidth,y+3,badgeWidth,24);
             }
             for (int j=grid.start(r); j<grid.end(r); j++) {
                 int slot = j-grid.start(r);
@@ -356,8 +399,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (onTools) {
             title.setText(tools.get(tool).getText());
             subtitle.setText(tool==0 ? (filter.isEmpty() ? "Найти приложение на телевизоре" : "Показать все приложения")
-                    : tool==1 ? "Открыть настройки телевизора" : "Управление главным экраном и избранным");
-            guide.setText("OK   Выбрать          ↓   К приложениям");
+                    : tool==1 ? "Открыть настройки телевизора" :
+                    tool==2 ? "Управление главным экраном и избранным" : "Выбрать пейзаж и интенсивность снега");
+            guide.setText("OK   Выбрать          ↓   К приложениям          ↑   Пейзаж на весь экран");
         } else {
             wanted = e.pkg;
             section = line.id;
@@ -365,8 +409,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             subtitle.setText(!name.equals(e.name) ? "Открыть в приложении «"+name+"»" :
                     !layout.hint.isEmpty() ? layout.hint :
                     layout.pins.contains(e.pkg) ? "В избранном" : "Удерживайте OK, чтобы добавить в избранное");
-            guide.setText("OK   Открыть          Удерживать OK   Меню          Назад   "+
-                    (!filter.isEmpty() ? "Сбросить поиск" : grid.row > 0 || grid.col > 0 ? "К началу" : "К панели"));
+            guide.setText("OK   Открыть        Удерживать OK   Меню        Назад   "+
+                    (!filter.isEmpty() ? "Сбросить поиск" : grid.row > 0 || grid.col > 0 ? "К началу" : "К панели")+
+                    "        0   Пейзаж");
         }
     }
 
@@ -386,6 +431,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         put(card,icon,(width-48)/2,11,48,48);
         put(card,caption,7,63,width-14,24);
+        if ("pins".equals(rows.get(r).id) && col < 9) {
+            TextView key = text(String.valueOf(col+1),12,0xfff1f5ff,true);
+            key.setGravity(Gravity.CENTER);
+            key.setBackground(surface(0x60405672,0x6b09182b,10,false));
+            key.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.setContentDescription(e.name + ", избранное, кнопка " + (col+1));
+            put(card,key,9,8,20,20);
+        }
         if (layout.pins.contains(e.pkg) && !"pins".equals(rows.get(r).id)) {
             TextView star = text("★",14,0xffffdf93,true);
             star.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -430,7 +483,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         float gain = focus ? 1f : .69f;
         int from = Color.rgb((int)(Color.red(rgb)*gain), (int)(Color.green(rgb)*gain),
                 (int)(Color.blue(rgb)*gain));
-        card.setBackground(surface(from,focus ? 0xff26304a : 0xff151c30,15,focus));
+        // Preserve the artwork through the top of each tile. A denser bottom
+        // protects white text even above the bright tree reflection.
+        int glass = (from & 0x00ffffff) | (focus ? 0xa9000000 : 0x72000000);
+        GradientDrawable panel = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{glass, focus ? 0x82203d59 : 0x590e1c33, focus ? 0xdb10243c : 0xcc07142b});
+        panel.setCornerRadius(px(15));
+        panel.setStroke(Math.max(1,px(focus ? 2.4f : .8f)),focus ? 0xffffefc7 : 0x5ca6c8ed);
+        card.setBackground(panel);
     }
 
     static boolean visible() {
@@ -442,7 +502,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
      * key injection into other apps. Both input paths use the same local cursor. */
     static JSONObject move(String direction) throws Exception {
         HomeActivity a = foreground.get();
-        if (a == null || !visible() || !a.loaded || !a.hasWindowFocus()
+        if (a == null || !visible() || a.ambient || !a.loaded || !a.hasWindowFocus()
                 || (a.popup != null && a.popup.isShowing()))
             throw new Exception("module_error: home_not_focused");
         int key;
@@ -463,6 +523,36 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         int key = e.getKeyCode();
         if (stage == null || tools.isEmpty()) return super.dispatchKeyEvent(e);
+        if (wakeKey != KeyEvent.KEYCODE_UNKNOWN && key == wakeKey) {
+            if (e.getAction() == KeyEvent.ACTION_UP) wakeKey = KeyEvent.KEYCODE_UNKNOWN;
+            if (e.getAction() != KeyEvent.ACTION_DOWN || e.getRepeatCount() > 0) return true;
+            wakeKey = KeyEvent.KEYCODE_UNKNOWN;
+        }
+        if (ambient && (KeyEvent.isGamepadButton(key) || key == KeyEvent.KEYCODE_BACK ||
+                key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_ENTER ||
+                (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_CENTER) ||
+                (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9))) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                wakeKey = key;
+                setAmbient(false);
+            }
+            return true;
+        }
+        if (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
+                int number = key-KeyEvent.KEYCODE_0;
+                if (number == 0) setAmbient(true);
+                else if (loaded && filter.isEmpty() && !rows.isEmpty() && "pins".equals(rows.get(0).id)
+                        && number <= rows.get(0).items.size()) {
+                    onTools = false;
+                    grid.select(0,number-1);
+                    drawShelves();
+                    launch(rows.get(0).items.get(number-1).pkg);
+                } else if (filter.isEmpty()) message("Добавьте приложение в избранное, удерживая OK");
+                else message("Сначала закройте поиск");
+            }
+            return true;
+        }
         if (key == KeyEvent.KEYCODE_MENU && loaded && !onTools && !rows.isEmpty()) {
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0)
                 menu(rows.get(grid.row).items.get(grid.col).pkg);
@@ -470,12 +560,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         }
         if (key < KeyEvent.KEYCODE_DPAD_UP || key > KeyEvent.KEYCODE_DPAD_RIGHT)
             return super.dispatchKeyEvent(e);
-        if (e.getAction() == KeyEvent.ACTION_DOWN) navigate(key);
+        if (e.getAction() == KeyEvent.ACTION_DOWN &&
+                !(onTools && key == KeyEvent.KEYCODE_DPAD_UP && e.getRepeatCount() > 0)) navigate(key);
         return true;
     }
 
     private void navigate(int key) {
         if (onTools || rows.isEmpty()) {
+            if (key == KeyEvent.KEYCODE_DPAD_UP) { setAmbient(true); return; }
             if (key == KeyEvent.KEYCODE_DPAD_DOWN && !rows.isEmpty()) onTools = false;
             if (key == KeyEvent.KEYCODE_DPAD_LEFT) tool = Math.max(0, tool-1);
             if (key == KeyEvent.KEYCODE_DPAD_RIGHT) tool = Math.min(tools.size()-1,tool+1);
@@ -497,6 +589,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     @Override public void onBackPressed() {
+        if (ambient) { setAmbient(false); return; }
         if (stage == null || tools.isEmpty()) { super.onBackPressed(); return; }
         if (!filter.isEmpty()) { clearSearch(); return; }
         if (onTools && !rows.isEmpty()) { onTools = false; focus(); return; }
@@ -574,6 +667,62 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             message(!pinned ? "Добавлено в избранное" :
                     index==1 ? "Теперь в начале" : "Убрано из избранного");
         }).show();
+    }
+
+    private void applyScene() {
+        boolean winter = mode != Snowfall.DUSK;
+        dusk.setVisibility(winter ? View.GONE : View.VISIBLE);
+        landscape.setVisibility(winter ? View.VISIBLE : View.GONE);
+        snow.setMode(mode);
+        if (!winter || decoding || lake != null) return;
+        decoding = true;
+        source.worker.execute(() -> {
+            Bitmap bitmap = BitmapFactory.decodeResource(getResources(), R.drawable.winter_lake);
+            runOnUiThread(() -> {
+                if (isDestroyed()) return;
+                decoding = false;
+                lake = bitmap;
+                if (lake == null) {
+                    mode = Snowfall.DUSK;
+                    applyScene();
+                } else landscape.setImageBitmap(lake);
+            });
+        });
+    }
+
+    private void setAmbient(boolean value) {
+        ambient = value;
+        stage.animate().cancel();
+        stage.setImportantForAccessibility(value ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (android.animation.ValueAnimator.areAnimatorsEnabled() && active) {
+            stage.animate().alpha(value ? 0 : 1).setDuration(value ? 320 : 165).start();
+        } else stage.setAlpha(value ? 0 : 1);
+        if (!value && active) focus();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (ambient) setAmbient(false);
+    }
+
+    @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
+        if (ambient) {
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) setAmbient(false);
+            return true;
+        }
+        return super.dispatchTouchEvent(e);
+    }
+
+    private void wallpapers() {
+        String[] scenes = {"Зима · тихий снег", "Зима · снегопад", "Зима · без движения", "Сумерки"};
+        popup = dialog().setTitle("Обои").setSingleChoiceItems(scenes,mode,(d,which) -> {
+            mode = which;
+            prefs.edit().putInt(SCENE, which).apply();
+            applyScene();
+            d.dismiss();
+        }).setPositiveButton("Во весь экран",(d,which) -> setAmbient(true))
+                .setNegativeButton("Назад",null).show();
     }
 
     private void systemMenu() {
