@@ -1,509 +1,634 @@
 package org.tvagent.modules.home;
 
 import android.app.Activity;
-import android.content.Context;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
-import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
-import android.view.ViewGroup;
-import android.widget.HorizontalScrollView;
+import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
+import android.widget.TextClock;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.text.Collator;
-import java.text.SimpleDateFormat;
+import java.lang.ref.WeakReference;
+import org.tvagent.modules.home.HomeLayout.Entry;
+import org.tvagent.modules.home.HomeLayout.Shelf;
+
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Comparator;
-import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
-/** EnterCord Home — the launcher screen of module "home".
- *
- *  A thin renderer, per the thin-client doctrine: everything on this
- *  screen is either (a) DATA pushed by the server as layout JSON
- *  (title, hint, continue-watching items, pinned packages) or (b)
- *  facts of the device itself (clock, installed apps and their
- *  icons). No catalogue and no intelligence live here — the server
- *  composes, this screen displays and executes.
- *
- *  UX (v0.1.6): a TV-first launcher surface — header with a live
- *  clock, a "continue" row of wide cards, a pinned row, and the full
- *  app catalogue as a grid of icon tiles. Every card carries a clear
- *  focus state (accent frame, lift + scale, brightened label): on a
- *  TV the focus IS the cursor, so it must be unmissable. OK opens,
- *  long-press opens the app's system details page. The last focused
- *  package is remembered and restored on resume.
- *
- *  v0.1.7 navigation fix: DPAD left/right died inside the nested
- *  scroll containers (geometric focus search is unreliable there),
- *  so every card gets explicit nextFocus neighbours wired from the
- *  row/column it was built in; the focus lift uses translationZ,
- *  never bringToFront (which reorders a LinearLayout's children). */
-public class HomeActivity extends Activity {
+/** Two visible shelves. Server data specifies shortcuts, the owner controls favorites. */
+public class HomeActivity extends Activity implements SharedPreferences.OnSharedPreferenceChangeListener {
+    private static final String PINS = "local_pins", FOCUS = "ui_last_focus_pkg", SECTION = "ui_section";
+    private static final int WHITE = Color.WHITE, SOFT = 0xffcbd6ee, SKY = 0xff97e8ff;
+    private static final int LEFT = 48, SPAN = 864, GAP = 16;
+    private static final int MATCH = -1;
+    private static WeakReference<HomeActivity> foreground = new WeakReference<>(null);
+    private SharedPreferences prefs;
+    private HomeApps source;
+    private HomeLayout layout;
+    private Map<String,Entry> apps = new LinkedHashMap<>();
+    private List<Shelf> rows = new ArrayList<>();
+    private HomeGrid grid = new HomeGrid();
+    private final List<TextView> tools = new ArrayList<>();
+    private final List<View> cells = new ArrayList<>();
+    private FrameLayout stage, shelves;
+    private TextView brand, title, subtitle, guide;
+    private String filter = "", wanted, section, beforeSearch, beforeSection;
+    private int scan, tool;
+    private volatile int rendering;
+    private boolean active, onTools, loaded, updating;
+    private float sx, sy, unit;
+    private AlertDialog popup;
 
-    // Palette: deep blue-black surfaces, one electric accent.
-    private static final int BG_TOP = Color.rgb(13, 18, 32);
-    private static final int BG_BOTTOM = Color.rgb(4, 6, 12);
-    private static final int CARD_BG = Color.rgb(22, 29, 48);
-    private static final int CARD_STROKE = Color.rgb(43, 54, 84);
-    private static final int CARD_BG_FOCUSED = Color.rgb(38, 50, 82);
-    private static final int ACCENT = Color.rgb(96, 180, 255);
-    private static final int TEXT_MAIN = Color.WHITE;
-    private static final int TEXT_MUTED = Color.rgb(158, 170, 196);
-    private static final int TEXT_FAINT = Color.rgb(110, 122, 148);
-
-    private static final int GRID_COLUMNS = 6;
-    private static final String KEY_LAST_FOCUS = "ui_last_focus_pkg";
-
-    private TextView clockView;
-    private TextView dateView;
-    private String firstFocusPkg;
-    /** Every focusable row in build order, for explicit DPAD wiring. */
-    private final List<List<View>> navRows = new ArrayList<>();
-    private final Handler tick = new Handler(Looper.getMainLooper());
-    private final Runnable tickRun = new Runnable() {
-        @Override public void run() { updateClock(); tick.postDelayed(this, 15000); }
-    };
-
-    @Override protected void onCreate(Bundle savedInstanceState) {
-        super.onCreate(savedInstanceState);
-        overridePendingTransition(0, 0);
-        getWindow().setBackgroundDrawable(bgGradient());
-        buildUi();
+    @Override protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs = getSharedPreferences(HomeModule.PREFS, MODE_PRIVATE);
+        if (!enabled()) { exitToSystem(); return; }
+        source = new HomeApps(this);
+        wanted = prefs.getString(FOCUS, "");
+        section = prefs.getString(SECTION, "");
+        getWindow().setBackgroundDrawableResource(android.R.color.black);
+        stage = frame();
+        // Lay out a usable first frame immediately. Adjust for actual insets on resize.
+        android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+        resize(metrics.widthPixels, metrics.heightPixels);
+        setContentView(stage);
+        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
+            if (r-l != Math.round(sx*960) || b-t != Math.round(sy*540))
+                stage.post(() -> {
+                    if (!isDestroyed()) resize(stage.getWidth(), stage.getHeight());
+                });
+        });
     }
+
+    private void resize(int w, int h) {
+        if (w <= 0 || h <= 0 || (w == Math.round(sx*960) && h == Math.round(sy*540))) return;
+        sx = w / 960f;
+        sy = h / 540f;
+        unit = Math.min(sx, sy);
+        build();
+    }
+
+    private boolean enabled() { return prefs.getBoolean(HomeModule.KEY_ENABLED, false); }
 
     @Override protected void onResume() {
         super.onResume();
-        updateClock();
-        tick.removeCallbacks(tickRun);
-        tick.postDelayed(tickRun, 15000);
-        restoreFocus();
+        if (source == null) return;
+        if (!enabled()) { exitToSystem(); return; }
+        active = true;
+        foreground = new WeakReference<>(this);
+        prefs.registerOnSharedPreferenceChangeListener(this);
+        if (sx > 0 && loaded) refresh();
+        scanApps();
+    }
+
+    private void scanApps() {
+        int request = ++scan;
+        source.worker.execute(() -> {
+            try {
+                Map<String,Entry> list = source.query();
+                runOnUiThread(() -> {
+                    if (request != scan || !active) return;
+                    apps = list;
+                    loaded = true;
+                    if (sx > 0 && loaded) refresh();
+                });
+            } catch (RuntimeException error) {
+                runOnUiThread(() -> {
+                    if (active && scan == request) {
+                    loaded = true;
+                    if (sx > 0) refresh();
+                    message("Не удалось загрузить список приложений");
+                }
+                });
+            }
+        });
     }
 
     @Override protected void onPause() {
+        active = false;
+        if (foreground.get() == this) foreground.clear();
+        prefs.unregisterOnSharedPreferenceChangeListener(this);
+        if (wanted != null && filter.isEmpty() && loaded)
+            prefs.edit().putString(FOCUS, wanted).putString(SECTION, section).apply();
         super.onPause();
-        tick.removeCallbacks(tickRun);
-        rememberFocus();
     }
 
-    // ---------- data ----------
-
-    private JSONObject layout() {
-        SharedPreferences p = prefs();
-        String s = p.getString("layout_json", null);
-        if (s != null) {
-            try { return new JSONObject(s); } catch (Exception ignored) { }
-        }
-        return new JSONObject();
+    @Override protected void onDestroy() {
+        if (popup != null) popup.dismiss();
+        rendering++;
+        if (source != null) source.worker.shutdownNow();
+        super.onDestroy();
     }
 
-    private SharedPreferences prefs() {
-        return getSharedPreferences("module_home", Context.MODE_PRIVATE);
+    @Override public void onSharedPreferenceChanged(SharedPreferences p, String key) {
+        if (!active) return;
+        if (!enabled()) { exitToSystem(); return; }
+        if (HomeModule.KEY_LAYOUT.equals(key) && sx > 0) refresh();
     }
 
-    private void updateClock() {
-        if (clockView == null) return;
-        clockView.setText(new SimpleDateFormat("HH:mm", Locale.getDefault()).format(new Date()));
-        dateView.setText(new SimpleDateFormat("EEEE, d MMMM", new Locale("ru")).format(new Date()));
+    private int px(float n) { return Math.round(n * unit); }
+
+    private FrameLayout frame() {
+        FrameLayout f = new FrameLayout(this);
+        f.setClipChildren(false);
+        f.setClipToPadding(false);
+        return f;
     }
 
-    private static final class AppEntry {
-        final String pkg; final String label;
-        AppEntry(String pkg, String label) { this.pkg = pkg; this.label = label; }
+    private void put(FrameLayout f, View v, int x, int y, int w, int h) {
+        int left = Math.round(sx*x), top = Math.round(sy*y);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                Math.round(sx*(x+w))-left, Math.round(sy*(y+h))-top, Gravity.TOP|Gravity.LEFT);
+        lp.leftMargin = left;
+        lp.topMargin = top;
+        f.addView(v, lp);
     }
 
-    /** All launchable TV apps except ourselves, sorted by label. */
-    private List<AppEntry> launchableApps() {
-        PackageManager pm = getPackageManager();
-        List<AppEntry> out = new ArrayList<>();
-        List<ResolveInfo> all = new ArrayList<>();
-        for (String cat : new String[]{Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER}) {
-            Intent q = new Intent(Intent.ACTION_MAIN);
-            q.addCategory(cat);
-            all.addAll(pm.queryIntentActivities(q, 0));
-        }
-        for (ResolveInfo ri : all) {
-            if (ri.activityInfo == null) continue;
-            String pkg = ri.activityInfo.packageName;
-            if (pkg.equals(getPackageName())) continue;
-            boolean dup = false;
-            for (AppEntry e : out) if (e.pkg.equals(pkg)) { dup = true; break; }
-            if (!dup) out.add(new AppEntry(pkg, ri.loadLabel(pm).toString()));
-        }
-        final Collator col = Collator.getInstance(new Locale("ru"));
-        Collections.sort(out, new Comparator<AppEntry>() {
-            @Override public int compare(AppEntry a, AppEntry b) {
-                return col.compare(a.label, b.label);
-            }
-        });
-        return out;
-    }
-
-    private Drawable appIcon(String pkg) {
-        try {
-            return getPackageManager().getApplicationIcon(pkg);
-        } catch (Exception e) {
-            GradientDrawable g = new GradientDrawable();
-            g.setShape(GradientDrawable.OVAL);
-            g.setColor(CARD_STROKE);
-            return g;
-        }
-    }
-
-    private void launch(String pkg) {
-        if (pkg == null || pkg.isEmpty()) return;
-        PackageManager pm = getPackageManager();
-        Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
-        if (i == null) i = pm.getLaunchIntentForPackage(pkg);
-        if (i == null) return;
-        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        startActivity(i);
-    }
-
-    private void openAppDetails(String pkg) {
-        try {
-            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
-            i.setData(Uri.parse("package:" + pkg));
-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(i);
-        } catch (Exception ignored) { }
-    }
-
-    // ---------- UI ----------
-
-    private void buildUi() {
-        JSONObject layout = layout();
-        String title = layout.optString("title", "EnterCord Home");
-        String hint = layout.optString("hint",
-                "Выберите приложение — или попросите агента найти и включить.");
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackground(bgGradient());
-        root.setClipChildren(false);
-        root.setPadding(dp(56), dp(34), dp(56), dp(28));
-
-        // Header: clock + date on the left, product title on the right.
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.BOTTOM);
-        LinearLayout clockBox = new LinearLayout(this);
-        clockBox.setOrientation(LinearLayout.VERTICAL);
-        clockView = text("", 52, TEXT_MAIN);
-        clockView.setTypeface(Typeface.DEFAULT_BOLD);
-        dateView = text("", 19, TEXT_MUTED);
-        clockBox.addView(clockView);
-        clockBox.addView(dateView);
-        header.addView(clockBox, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView titleView = text(title, 26, TEXT_MAIN);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
-        titleView.setGravity(Gravity.RIGHT);
-        header.addView(titleView);
-        root.addView(header);
-
-        TextView hintView = text(hint, 18, TEXT_FAINT);
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hp.topMargin = dp(6);
-        root.addView(hintView, hp);
-
-        // Content scrolls under the fixed header.
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        content.setClipChildren(false);
-
-        JSONArray cont = layout.optJSONArray("continue");
-        if (cont != null && cont.length() > 0) {
-            content.addView(sectionLabel("ПРОДОЛЖИТЬ"));
-            LinearLayout row = rowBox();
-            List<View> navRow = new ArrayList<>();
-            for (int i = 0; i < cont.length(); i++) {
-                JSONObject item = cont.optJSONObject(i);
-                if (item == null) continue;
-                final String pkg = item.optString("package", "");
-                String label = item.optString("title", pkg);
-                if (pkg.isEmpty()) continue;
-                View card = continueCard(pkg, label);
-                row.addView(card);
-                navRow.add(card);
-                if (firstFocusPkg == null) firstFocusPkg = pkg;
-            }
-            if (!navRow.isEmpty()) navRows.add(navRow);
-            content.addView(scrollRow(row));
-        }
-
-        List<AppEntry> apps = launchableApps();
-
-        JSONArray pins = layout.optJSONArray("pins");
-        if (pins != null && pins.length() > 0) {
-            content.addView(sectionLabel("ИЗБРАННОЕ"));
-            LinearLayout row = rowBox();
-            List<View> navRow = new ArrayList<>();
-            for (int i = 0; i < pins.length(); i++) {
-                String pkg = pins.optString(i, "");
-                AppEntry e = findApp(apps, pkg);
-                if (e == null) continue;
-                View tile = appTile(e);
-                row.addView(tile);
-                navRow.add(tile);
-                if (firstFocusPkg == null) firstFocusPkg = e.pkg;
-            }
-            if (!navRow.isEmpty()) navRows.add(navRow);
-            content.addView(scrollRow(row));
-        }
-
-        content.addView(sectionLabel("ПРИЛОЖЕНИЯ"));
-        for (int start = 0; start < apps.size(); start += GRID_COLUMNS) {
-            LinearLayout row = rowBox();
-            List<View> navRow = new ArrayList<>();
-            int end = Math.min(start + GRID_COLUMNS, apps.size());
-            for (int i = start; i < end; i++) {
-                View tile = appTile(apps.get(i));
-                row.addView(tile);
-                navRow.add(tile);
-                if (firstFocusPkg == null) firstFocusPkg = apps.get(i).pkg;
-            }
-            if (!navRow.isEmpty()) navRows.add(navRow);
-            content.addView(row);
-        }
-
-        TextView footer = text("OK — открыть   ·   долгое нажатие — сведения о приложении", 15, TEXT_FAINT);
-        LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fp.topMargin = dp(22);
-        content.addView(footer, fp);
-
-        ScrollView sv = new ScrollView(this);
-        sv.setFillViewport(true);
-        sv.addView(content);
-        LinearLayout.LayoutParams svp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        svp.topMargin = dp(8);
-        root.addView(sv, svp);
-
-        setContentView(root);
-        wireNavigation();
-        updateClock();
-    }
-
-    /** Explicit DPAD graph: left/right within a row, up/down to the
-     *  same column (clamped) in the neighbouring row. Geometric focus
-     *  search inside nested ScrollViews proved unreliable for
-     *  left/right on the live TV, so the graph is stated, not hoped
-     *  for. Edge cells keep the default search as a fallback. */
-    private void wireNavigation() {
-        for (int r = 0; r < navRows.size(); r++) {
-            List<View> row = navRows.get(r);
-            for (int c = 0; c < row.size(); c++) {
-                View v = row.get(c);
-                if (v.getId() == View.NO_ID) v.setId(View.generateViewId());
-                if (c > 0) v.setNextFocusLeftId(row.get(c - 1).getId());
-                if (c < row.size() - 1) v.setNextFocusRightId(row.get(c + 1).getId());
-                if (r > 0) {
-                    List<View> up = navRows.get(r - 1);
-                    v.setNextFocusUpId(up.get(Math.min(c, up.size() - 1)).getId());
-                }
-                if (r < navRows.size() - 1) {
-                    List<View> down = navRows.get(r + 1);
-                    v.setNextFocusDownId(down.get(Math.min(c, down.size() - 1)).getId());
-                }
-            }
-        }
-    }
-
-    private AppEntry findApp(List<AppEntry> apps, String pkg) {
-        for (AppEntry e : apps) if (e.pkg.equals(pkg)) return e;
-        return null;
-    }
-
-    private LinearLayout rowBox() {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setClipChildren(false);
-        // Vertical breathing room so a scaled focused card is not clipped.
-        row.setPadding(0, dp(8), 0, dp(8));
-        return row;
-    }
-
-    private HorizontalScrollView scrollRow(LinearLayout row) {
-        HorizontalScrollView hsv = new HorizontalScrollView(this);
-        hsv.setHorizontalScrollBarEnabled(false);
-        hsv.setClipChildren(false);
-        hsv.addView(row);
-        return hsv;
-    }
-
-    /** Wide card for the continue row: app icon + title. */
-    private View continueCard(final String pkg, String label) {
-        LinearLayout card = cardBase(dp(272), dp(86));
-        ImageView icon = new ImageView(this);
-        icon.setImageDrawable(appIcon(pkg));
-        LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(52), dp(52));
-        ip.rightMargin = dp(14);
-        card.addView(icon, ip);
-        TextView t = text(label, 19, TEXT_MAIN);
-        t.setMaxLines(2);
-        t.setEllipsize(TextUtils.TruncateAt.END);
-        card.addView(t, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        wireCard(card, pkg, t, true);
-        return card;
-    }
-
-    /** Square icon tile for pins and the app grid. */
-    private View appTile(final AppEntry e) {
-        LinearLayout card = cardBase(dp(124), dp(124));
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER);
-        ImageView icon = new ImageView(this);
-        icon.setImageDrawable(appIcon(e.pkg));
-        card.addView(icon, new LinearLayout.LayoutParams(dp(56), dp(56)));
-        TextView t = text(e.label, 14, TEXT_MUTED);
-        t.setGravity(Gravity.CENTER);
-        t.setMaxLines(2);
-        t.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = dp(8);
-        tp.leftMargin = dp(6);
-        tp.rightMargin = dp(6);
-        card.addView(t, tp);
-        wireCard(card, e.pkg, t, false);
-        return card;
-    }
-
-    private LinearLayout cardBase(int w, int h) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(16), dp(10), dp(16), dp(10));
-        card.setBackground(cardDrawable(false));
-        card.setFocusable(true);
-        card.setFocusableInTouchMode(false);
-        card.setClickable(true);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(w, h);
-        lp.rightMargin = dp(12);
-        card.setLayoutParams(lp);
-        return card;
-    }
-
-    /** Click / long-press behaviour + the focus highlight that makes
-     *  the current card unmissable: accent frame, brighter fill, a
-     *  lift (scale) and a brightened label. */
-    private void wireCard(final LinearLayout card, final String pkg,
-                          final TextView label, final boolean labelAlwaysMain) {
-        card.setTag(pkg);
-        card.setOnClickListener(v -> launch(pkg));
-        card.setOnLongClickListener(v -> { openAppDetails(pkg); return true; });
-        card.setOnFocusChangeListener((v, hasFocus) -> {
-            card.setBackground(cardDrawable(hasFocus));
-            if (!labelAlwaysMain) label.setTextColor(hasFocus ? TEXT_MAIN : TEXT_MUTED);
-            card.animate().scaleX(hasFocus ? 1.09f : 1f).scaleY(hasFocus ? 1.09f : 1f)
-                    .setDuration(130).start();
-            // Lift on the Z axis only. bringToFront() here would move
-            // the card to the end of its LinearLayout row — reordering
-            // the visual sequence on every focus change.
-            card.setTranslationZ(hasFocus ? dp(10) : 0f);
-            if (hasFocus) {
-                prefs().edit().putString(KEY_LAST_FOCUS, pkg).apply();
-            }
-        });
-    }
-
-    private GradientDrawable cardDrawable(boolean focused) {
-        GradientDrawable g = new GradientDrawable();
-        g.setShape(GradientDrawable.RECTANGLE);
-        g.setCornerRadius(dp(16));
-        if (focused) {
-            g.setColor(CARD_BG_FOCUSED);
-            g.setStroke(dp(3), ACCENT);
-        } else {
-            g.setColor(CARD_BG);
-            g.setStroke(dp(1), CARD_STROKE);
-        }
-        return g;
-    }
-
-    private GradientDrawable bgGradient() {
-        return new GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{BG_TOP, BG_BOTTOM});
-    }
-
-    private void restoreFocus() {
-        String pkg = prefs().getString(KEY_LAST_FOCUS, null);
-        View target = findCard(pkg != null ? pkg : firstFocusPkg);
-        if (target != null) target.requestFocus();
-    }
-
-    private void rememberFocus() {
-        View f = getCurrentFocus();
-        if (f != null && f.getTag() instanceof String) {
-            prefs().edit().putString(KEY_LAST_FOCUS, (String) f.getTag()).apply();
-        }
-    }
-
-    private View findCard(String pkg) {
-        if (pkg == null) return null;
-        View root = findViewById(android.R.id.content);
-        return findCardIn(root, pkg);
-    }
-
-    private View findCardIn(View v, String pkg) {
-        if (v == null) return null;
-        if (pkg.equals(v.getTag())) return v;
-        if (v instanceof ViewGroup) {
-            ViewGroup g = (ViewGroup) v;
-            for (int i = 0; i < g.getChildCount(); i++) {
-                View r = findCardIn(g.getChildAt(i), pkg);
-                if (r != null) return r;
-            }
-        }
-        return null;
-    }
-
-    // ---------- small helpers ----------
-
-    private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
-
-    private TextView text(String s, int sp, int color) {
+    private TextView text(String s, int size, int color, boolean medium) {
         TextView t = new TextView(this);
+        style(t, size, color, medium);
         t.setText(s);
-        t.setTextSize(sp);
-        t.setTextColor(color);
         return t;
     }
 
-    private TextView sectionLabel(String s) {
-        TextView t = text(s, 16, ACCENT);
-        t.setLetterSpacing(0.18f);
-        t.setTypeface(Typeface.DEFAULT_BOLD);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(24);
-        lp.bottomMargin = dp(4);
-        t.setLayoutParams(lp);
-        return t;
+    private void style(TextView t, int size, int color, boolean medium) {
+        t.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(size));
+        t.setTextColor(color);
+        t.setTypeface(Typeface.create(medium ? "sans-serif-medium" : "sans-serif", Typeface.NORMAL));
+        t.setGravity(Gravity.CENTER_VERTICAL | Gravity.LEFT);
+        t.setSingleLine();
+        t.setIncludeFontPadding(false);
+        t.setEllipsize(TextUtils.TruncateAt.END);
     }
+
+    private GradientDrawable surface(int from, int to, int radius, boolean selected) {
+        GradientDrawable shape = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{from,to});
+        shape.setCornerRadius(px(radius));
+        shape.setStroke(Math.max(1,px(selected ? 2.6f : .65f)), selected ? WHITE : 0x28ffffff);
+        return shape;
+    }
+
+    private void build() {
+        updating = true;
+        stage.removeAllViews();
+        tools.clear();
+        stage.addView(new Horizon(this),MATCH,MATCH);
+        // Three strokes of the EnterCord monogram.
+        for (int i=0; i<3; i++) {
+            View bar = new View(this);
+            bar.setBackground(surface(SKY, 0xff729aff, 3, false));
+            put(stage,bar,LEFT,30+8*i,i == 1 ? 15 : 22,5);
+        }
+        brand = text("",19,WHITE,true);
+        put(stage,brand,81,20,325,40);
+        addTool("Поиск", 457, 92, this::search);
+        addTool("Настройки", 557, 120, () -> open(new Intent(Settings.ACTION_SETTINGS)));
+        addTool("Система", 685, 108, this::systemMenu);
+        TextClock clock = new TextClock(this);
+        style(clock,23,WHITE,true);
+        clock.setFormat12Hour("h:mm a");
+        clock.setFormat24Hour("HH:mm");
+        clock.setGravity(Gravity.CENTER_VERTICAL | Gravity.RIGHT);
+        put(stage,clock,798,20,114,40);
+        TextView date = text("",15,SKY,true);
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat("EEEE, d MMMM", new Locale("ru"));
+        Runnable updateDate = () -> {
+            format.setTimeZone(java.util.TimeZone.getDefault());
+            date.setText(format.format(new java.util.Date()));
+        };
+        updateDate.run();
+        clock.addTextChangedListener(new android.text.TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+            @Override public void afterTextChanged(android.text.Editable s) { updateDate.run(); }
+        });
+        put(stage,date,LEFT,83,400,24);
+        title = text("",44,WHITE,true);
+        title.setAutoSizeTextTypeUniformWithConfiguration(Math.max(1,px(24)),Math.max(2,px(44)),Math.max(1,px(1)),
+                TypedValue.COMPLEX_UNIT_PX);
+        put(stage,title,LEFT,108,486,58);
+        subtitle = text("",16,SOFT,false);
+        put(stage,subtitle,LEFT,168,470,27);
+        shelves = frame();
+        stage.addView(shelves,MATCH,MATCH);
+        guide = text("",14,SOFT,false);
+        put(stage,guide,LEFT,488,SPAN,32);
+        refresh();
+    }
+
+    private void addTool(String name, int x, int w, Runnable action) {
+        TextView v = text(name,15,WHITE,true);
+        v.setGravity(Gravity.CENTER);
+        v.setFocusable(true);
+        v.setFocusableInTouchMode(true);
+        v.setBackground(surface(0x59202b45,0x68141e38,20,false));
+        int index = tools.size();
+        v.setOnClickListener(t -> action.run());
+        v.setOnFocusChangeListener((t, focus) -> {
+            int color = focus ? WHITE : 0x60141e38;
+            v.setBackground(surface(color,color,20,focus));
+            v.setTextColor(focus ? 0xff101832 : WHITE);
+            if (focus && loaded && !updating) { tool = index; onTools = true; updateHero(); }
+        });
+        tools.add(v);
+        put(stage,v,x,22,w,36);
+    }
+
+    private void refresh() {
+        layout = new HomeLayout(prefs.getString(HomeModule.KEY_LAYOUT,"{}"), prefs.getString(PINS,null));
+        brand.setText(layout.title);
+        tools.get(0).setText(filter.isEmpty() ? "Поиск" : "Сброс");
+        rows = layout.shelves(apps, filter);
+        grid = new HomeGrid();
+        int row = 0, col = 0;
+        for (int i=0; i<rows.size(); i++) {
+            Shelf shelf = rows.get(i);
+            grid.add(shelf.items.size(), shelf.slots);
+            if (shelf.id.equals(section)) {
+                for (int j=0; j<shelf.items.size(); j++) if (shelf.items.get(j).pkg.equals(wanted)) {
+                    row = i;
+                    col = j;
+                }
+            }
+        }
+        if (!rows.isEmpty()) grid.select(row,col);
+        drawShelves();
+    }
+
+    private void drawShelves() {
+        updating = true;
+        int generation = ++rendering;
+        cells.clear();
+        shelves.removeAllViews();
+        if (rows.isEmpty()) {
+            if (loaded) {
+                onTools = true;
+                tool = 0;
+            }
+            put(shelves,text(!loaded ? "Загрузка приложений…" :
+                    (filter.isEmpty() ? "Нет доступных приложений" : "Ничего не найдено. Назад — сбросить поиск"),
+                    20,SOFT,false),LEFT,245,SPAN,42);
+        }
+        for (int r=grid.first; r<Math.min(rows.size(),grid.first+HomeGrid.VISIBLE_ROWS); r++) {
+            Shelf shelf = rows.get(r);
+            int y = 206 + (r-grid.first)*141;
+            boolean catalog = "apps".equals(shelf.id);
+            int base = 0;
+            if (catalog) {
+                for (int i=r-1; i>=0 && rows.get(i).id.equals(shelf.id); i--) base += rows.get(i).items.size();
+            }
+            boolean first = r==grid.first || !rows.get(r-1).id.equals(shelf.id);
+            if (first) {
+                String heading = filter.isEmpty() ? shelf.title : "Поиск  ·  " + filter;
+                put(shelves,text(heading,18,WHITE,true),LEFT,y,670,30);
+                int total = shelf.items.size();
+                if (catalog) {
+                    total = base;
+                    for (int i=r; i<rows.size(); i++) total += rows.get(i).items.size();
+                }
+                int last = base + grid.end(r);
+                if (catalog && r==grid.first && r+1<rows.size()) last += rows.get(r+1).items.size();
+                TextView count = text(last == total && base + grid.start(r)==0 ? ""+total :
+                        (base + grid.start(r)+1)+"–"+last+"  /  "+total,14,SOFT,true);
+                count.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
+                put(shelves,count,752,y,160,30);
+            }
+            for (int j=grid.start(r); j<grid.end(r); j++) {
+                int slot = j-grid.start(r);
+                int x = HomeGrid.edge(SPAN+GAP,slot,shelf.slots);
+                int width = HomeGrid.edge(SPAN+GAP,slot+1,shelf.slots)-GAP-x;
+                int top = first ? y+40 : y+26;
+                tile(r,j,LEFT+x,top,width,generation);
+            }
+        }
+        updating = false;
+        focus();
+        updateHero();
+    }
+
+    private void focus() {
+        if (onTools || rows.isEmpty()) {
+            if (loaded || onTools) tools.get(tool).requestFocus();
+            return;
+        }
+        for (View v:cells) if (v.getTag().equals(grid.row+":"+grid.col)) {
+            v.requestFocus();
+            onTools = false;
+            return;
+        }
+    }
+
+    private void updateHero() {
+        if (title == null || layout == null) return;
+        if (!loaded || rows.isEmpty()) {
+            title.setText(filter.isEmpty() ? "Главная" : "Поиск");
+            subtitle.setText(filter);
+            guide.setText("OK   Выбрать");
+            return;
+        }
+        Shelf line = rows.get(grid.row);
+        Entry e = line.items.get(grid.col);
+        String name = apps.get(e.pkg).name;
+        if (onTools) {
+            title.setText(tools.get(tool).getText());
+            subtitle.setText(tool==0 ? (filter.isEmpty() ? "Найти приложение на телевизоре" : "Показать все приложения")
+                    : tool==1 ? "Открыть настройки телевизора" : "Управление главным экраном и избранным");
+            guide.setText("OK   Выбрать          ↓   К приложениям");
+        } else {
+            wanted = e.pkg;
+            section = line.id;
+            title.setText(e.name);
+            subtitle.setText(!name.equals(e.name) ? "Открыть в приложении «"+name+"»" :
+                    !layout.hint.isEmpty() ? layout.hint :
+                    layout.pins.contains(e.pkg) ? "В избранном" : "Удерживайте OK, чтобы добавить в избранное");
+            guide.setText("OK   Открыть          Удерживать OK   Меню          Назад   "+
+                    (!filter.isEmpty() ? "Сбросить поиск" : grid.row > 0 || grid.col > 0 ? "К началу" : "К панели"));
+        }
+    }
+
+    private void tile(int r, int col, int x, int y, int width, int generation) {
+        Entry e = rows.get(r).items.get(col);
+        FrameLayout card = frame();
+        card.setTag(r+":"+col);
+        card.setFocusable(true);
+        card.setFocusableInTouchMode(true);
+        card.setContentDescription(e.name + (layout.pins.contains(e.pkg) ? ", в избранном" : ""));
+        card.setOnClickListener(v -> launch(e.pkg));
+        card.setOnLongClickListener(v -> { menu(e.pkg); return true; });
+        TextView caption = text(e.name,15,WHITE,true);
+        caption.setGravity(Gravity.CENTER);
+        caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        ImageView icon = new ImageView(this);
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        put(card,icon,(width-48)/2,11,48,48);
+        put(card,caption,7,63,width-14,24);
+        if (layout.pins.contains(e.pkg) && !"pins".equals(rows.get(r).id)) {
+            TextView star = text("★",14,0xffffdf93,true);
+            star.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            put(card,star,width-24,4,22,22);
+        }
+        card.setOnFocusChangeListener((v, focused) -> {
+            paintCard(card, source.cache.get(e.pkg));
+            card.animate().cancel();
+            float scale = focused ? 1.055f : 1;
+            card.animate().scaleX(scale).scaleY(scale).translationY(focused ? -px(2) : 0)
+                    .setDuration(focused ? 145 : 95).setInterpolator(new DecelerateInterpolator()).start();
+            card.setTranslationZ(focused ? px(7) : 0);
+            if (focused && !updating && generation == rendering) {
+                if (r != grid.row || col != grid.col) grid.select(r,col);
+                onTools = false;
+                updateHero();
+            }
+        });
+        cells.add(card);
+        put(shelves, card, x, y, width, 92);
+        HomeApps.Art art = source.cache.get(e.pkg);
+        paintCard(card,art);
+        icon.setImageResource(android.R.drawable.sym_def_app_icon);
+        if (art != null) {
+            if (art.icon != null) icon.setImageBitmap(art.icon);
+        } else {
+            source.worker.execute(() -> {
+                if (generation != rendering) return;
+                HomeApps.Art loadedArt = source.load(e.pkg);
+                runOnUiThread(() -> {
+                    if (generation != rendering || isDestroyed()) return;
+                    if (loadedArt.icon != null) icon.setImageBitmap(loadedArt.icon);
+                    paintCard(card,loadedArt);
+                });
+            });
+        }
+    }
+
+    private void paintCard(FrameLayout card, HomeApps.Art art) {
+        boolean focus = card.isFocused();
+        int rgb = art == null ? 0xff374867 : art.tint;
+        float gain = focus ? 1f : .69f;
+        int from = Color.rgb((int)(Color.red(rgb)*gain), (int)(Color.green(rgb)*gain),
+                (int)(Color.blue(rgb)*gain));
+        card.setBackground(surface(from,focus ? 0xff26304a : 0xff151c30,15,focus));
+    }
+
+    static boolean visible() {
+        HomeActivity a = foreground.get();
+        return a != null && a.active && a.enabled() && !a.isFinishing();
+    }
+
+    /** AgentService already routes module calls on the main looper. No synthetic
+     * key injection into other apps. Both input paths use the same local cursor. */
+    static JSONObject move(String direction) throws Exception {
+        HomeActivity a = foreground.get();
+        if (a == null || !visible() || !a.loaded || !a.hasWindowFocus()
+                || (a.popup != null && a.popup.isShowing()))
+            throw new Exception("module_error: home_not_focused");
+        int key;
+        switch (direction) {
+            case "left":  key = KeyEvent.KEYCODE_DPAD_LEFT;  break;
+            case "right": key = KeyEvent.KEYCODE_DPAD_RIGHT; break;
+            case "up":    key = KeyEvent.KEYCODE_DPAD_UP;    break;
+            case "down":  key = KeyEvent.KEYCODE_DPAD_DOWN;  break;
+            default: throw new Exception("module_error: invalid_direction");
+        }
+        View old = a.stage.findFocus();
+        a.navigate(key);
+        return new JSONObject().put("moved", old != a.stage.findFocus())
+                .put("row", a.onTools ? -1 : a.grid.row)
+                .put("column", a.onTools ? a.tool : a.grid.col);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent e) {
+        int key = e.getKeyCode();
+        if (stage == null || tools.isEmpty()) return super.dispatchKeyEvent(e);
+        if (key == KeyEvent.KEYCODE_MENU && loaded && !onTools && !rows.isEmpty()) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0)
+                menu(rows.get(grid.row).items.get(grid.col).pkg);
+            return true;
+        }
+        if (key < KeyEvent.KEYCODE_DPAD_UP || key > KeyEvent.KEYCODE_DPAD_RIGHT)
+            return super.dispatchKeyEvent(e);
+        if (e.getAction() == KeyEvent.ACTION_DOWN) navigate(key);
+        return true;
+    }
+
+    private void navigate(int key) {
+        if (onTools || rows.isEmpty()) {
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN && !rows.isEmpty()) onTools = false;
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT) tool = Math.max(0, tool-1);
+            if (key == KeyEvent.KEYCODE_DPAD_RIGHT) tool = Math.min(tools.size()-1,tool+1);
+            focus();
+            return;
+        }
+        int first = grid.first, row = grid.row, offset = grid.start(row);
+        switch (key) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (!grid.vertical(-1)) { onTools = true; tool = 0; }
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN: grid.vertical(1); break;
+            case KeyEvent.KEYCODE_DPAD_LEFT: grid.horizontal(-1); break;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: grid.horizontal(1); break;
+            default: break;
+        }
+        if (first != grid.first || offset != grid.start(row)) drawShelves();
+        else focus();
+    }
+
+    @Override public void onBackPressed() {
+        if (stage == null || tools.isEmpty()) { super.onBackPressed(); return; }
+        if (!filter.isEmpty()) { clearSearch(); return; }
+        if (onTools && !rows.isEmpty()) { onTools = false; focus(); return; }
+        if (rows.isEmpty() || (grid.row==0 && grid.col==0)) {
+            tool = 0;
+            onTools = true;
+            focus();
+        } else {
+            grid.select(0,0);
+            drawShelves();
+        }
+    }
+
+    private void clearSearch() {
+        wanted = beforeSearch;
+        section = beforeSection;
+        filter = "";
+        onTools = false;
+        refresh();
+    }
+
+    private void search() {
+        if (!filter.isEmpty()) { clearSearch(); return; }
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setHint("Название приложения");
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(64)});
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        popup = dialog().setTitle("Поиск приложений").setView(input)
+                .setPositiveButton("Найти",(d,which) -> {
+                    String q = input.getText().toString().trim();
+                    if (q.isEmpty()) return;
+                    beforeSearch = wanted;
+                    beforeSection = section;
+                    wanted = section = "";
+                    filter = q;
+                    onTools = false;
+                    refresh();
+                }).setNegativeButton("Отмена",null).create();
+        input.setOnEditorActionListener((v,action,event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
+            popup.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            return true;
+        });
+        popup.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        popup.show();
+        input.requestFocus();
+    }
+
+    private AlertDialog.Builder dialog() {
+        return new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert);
+    }
+
+    private void menu(String id) {
+        Entry item = apps.get(id);
+        if (item == null) return;
+        boolean pinned = layout.pins.contains(id);
+        String[] options = pinned ? new String[]{"Убрать из избранного","Поставить первым","О приложении"} :
+                new String[]{"В избранное","О приложении"};
+        popup = dialog().setTitle(item.name).setItems(options,(dialog,index) -> {
+            if (index == options.length-1) {
+                open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",id,null)));
+                return;
+            }
+            List<String> next = new ArrayList<>();
+            for (String p : layout.pins) if (apps.containsKey(p) && !p.equals(id)) next.add(p);
+            if (!pinned || index==1) {
+                if (next.size() >= HomeLayout.LIMIT) { message("В избранном уже 32 приложения"); return; }
+                if (pinned) next.add(0,id); else next.add(id);
+            } else if ("pins".equals(section)) {
+                section = "apps";
+            }
+            prefs.edit().putString(PINS,new JSONArray(next).toString()).apply();
+            refresh();
+            message(!pinned ? "Добавлено в избранное" :
+                    index==1 ? "Теперь в начале" : "Убрано из избранного");
+        }).show();
+    }
+
+    private void systemMenu() {
+        popup = dialog().setTitle("EnterCord Home").setItems(new String[]{
+                "Выбор главного экрана","Вернуть избранное из раскладки","Выключить EnterCord Home"},
+                (d,index) -> {
+                    if (index==0) open(new Intent(Settings.ACTION_HOME_SETTINGS));
+                    if (index==1) {
+                        prefs.edit().remove(PINS).apply();
+                        refresh();
+                    }
+                    if (index==2) popup = dialog().setTitle("Выключить EnterCord Home?")
+                            .setMessage("Откроется системный экран. Агент и его память сохранятся.")
+                            .setNegativeButton("Отмена",null)
+                            .setPositiveButton("Выключить",(box,which) ->
+                                    prefs.edit().putBoolean(HomeModule.KEY_ENABLED,false).apply()).show();
+                }).show();
+    }
+
+    private void exitToSystem() {
+        if (isFinishing()) return;
+        try {
+            Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+            PackageManager pm = getPackageManager();
+            for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(i,PackageManager.MATCH_SYSTEM_ONLY)) {
+                if (ri.activityInfo == null || !ri.activityInfo.exported ||
+                        getPackageName().equals(ri.activityInfo.packageName)) continue;
+                try {
+                    startActivity(new Intent(i).setClassName(ri.activityInfo.packageName,
+                            ri.activityInfo.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    finish();
+                    return;
+                } catch (RuntimeException ignored) { }
+            }
+        } catch (RuntimeException ignored) { }
+        open(new Intent(Settings.ACTION_HOME_SETTINGS));
+        finish();
+    }
+
+    private void launch(String id) {
+        try {
+            PackageManager pm = getPackageManager();
+            Intent i = pm.getLeanbackLaunchIntentForPackage(id);
+            if (i == null) i = pm.getLaunchIntentForPackage(id);
+            if (i != null) { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return; }
+        } catch (RuntimeException unavailable) { /* refresh below */ }
+        message("Приложение недоступно");
+        source.cache.remove(id);
+        scanApps();
+    }
+
+    private void open(Intent intent) {
+        try { startActivity(intent); }
+        catch (RuntimeException unavailable) { message("Раздел недоступен на этом телевизоре"); }
+    }
+
+    private void message(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 }
