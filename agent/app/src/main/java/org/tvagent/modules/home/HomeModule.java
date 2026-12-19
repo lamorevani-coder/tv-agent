@@ -1,5 +1,6 @@
 package org.tvagent.modules.home;
 
+import android.app.KeyguardManager;
 import android.app.role.RoleManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
@@ -9,14 +10,21 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.Build;
+import android.os.PowerManager;
+import android.os.SystemClock;
 import android.view.KeyEvent;
+import android.view.accessibility.AccessibilityNodeInfo;
 
 import org.json.JSONObject;
+import org.tvagent.TvAccessibilityService;
 import org.tvagent.modules.TvModule;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
 /** Module "home" — EnterCord Home, the agent's own launcher surface.
  *
@@ -41,14 +49,21 @@ public class HomeModule implements TvModule {
     static final String KEY_LAYOUT = "layout_json";
 
     private final Context ctx;
+    private final HomeRecovery recovery;
+    private final SharedPreferences.OnSharedPreferenceChangeListener enabledListener =
+            (p, key) -> {
+                if (KEY_ENABLED.equals(key) && !enabled()) resetInput();
+            };
 
     public HomeModule(Context ctx) {
         this.ctx = ctx;
+        recovery = new HomeRecovery(this);
+        prefs().registerOnSharedPreferenceChangeListener(enabledListener);
         registerDialogReceiver();
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.1"; }
+    @Override public String version() { return "0.2.2"; }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.
@@ -62,11 +77,19 @@ public class HomeModule implements TvModule {
     // This is a best-effort signal, not proof of a physical button press.
     private final BroadcastReceiver dialogReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent intent) {
-            if (!Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(intent.getAction())) return;
-            if (!"homekey".equals(intent.getStringExtra("reason"))) return;
             if (!enabled()) return;
-            bump(KEY_DIALOG_HOME);
-            redirect();
+            String action = intent.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                resetInput();
+            } else if (Intent.ACTION_DREAMING_STARTED.equals(action)) {
+                recovery.dreamStarted();
+            } else if (Intent.ACTION_DREAMING_STOPPED.equals(action)) {
+                recovery.dreamStopped();
+            } else if (Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(action)
+                    && "homekey".equals(intent.getStringExtra("reason"))) {
+                bump(KEY_DIALOG_HOME);
+                recovery.dialogHome();
+            }
         }
     };
     private boolean dialogRegistered = false;
@@ -74,8 +97,11 @@ public class HomeModule implements TvModule {
     private synchronized void registerDialogReceiver() {
         if (dialogRegistered) return;
         try {
-            ctx.registerReceiver(dialogReceiver,
-                    new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+            IntentFilter filter = new IntentFilter(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+            filter.addAction(Intent.ACTION_DREAMING_STARTED);
+            filter.addAction(Intent.ACTION_DREAMING_STOPPED);
+            filter.addAction(Intent.ACTION_SCREEN_OFF);
+            ctx.registerReceiver(dialogReceiver, filter);
             dialogRegistered = true;
             prefs().edit().putInt(KEY_DIALOG_REG, 1).apply();
         } catch (Exception e) {
@@ -88,12 +114,7 @@ public class HomeModule implements TvModule {
         p.edit().putInt(key, p.getInt(key, 0) + 1).apply();
     }
 
-    /** ROLE_HOME state (Android 10+): the clean takeover — if the
-     *  system lets the owner grant this app the home role, the Home
-     *  press resolves straight to HomeActivity with no intermediate
-     *  system-launcher frame at all. Whether Google TV builds offer
-     *  the role to a third-party app is a device fact, not a given:
-     *  home.request_role exists to ask the device, live. */
+    /** The role, actual HOME resolver and focused window can disagree on TCL. */
     private JSONObject roleState() throws Exception {
         JSONObject r = new JSONObject();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -142,6 +163,8 @@ public class HomeModule implements TvModule {
                 JSONObject r = roleState();
                 r.put("enabled", enabled());
                 r.put("foreground", HomeActivity.visible());
+                r.put("focused", HomeActivity.focused());
+                recovery.describe(r);
                 r.put("local_pins", prefs().contains("local_pins"));
                 r.put("has_layout", layoutJson() != null);
                 return r;
@@ -168,8 +191,7 @@ public class HomeModule implements TvModule {
                 return new JSONObject().put("enabled", true);
             }
             case "home.disable": {
-                consumedHome = false;
-                lastRedirect = -1;
+                resetInput();
                 prefs().edit().putBoolean(KEY_ENABLED, false).apply();
                 return new JSONObject().put("enabled", false);
             }
@@ -211,9 +233,13 @@ public class HomeModule implements TvModule {
         seen.incrementAndGet();
         if (event.getKeyCode() != KeyEvent.KEYCODE_HOME) return false;
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            if (!redirect()) return false;
+            consumedHome = recovery.physicalHome();
+            if (!consumedHome) return false;
             bump(KEY_HOME_KEYS);
-            consumedHome = true;
+        } else if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()
+                && !consumedHome && recovery.wakeRelease()) {
+            bump(KEY_HOME_KEYS);
+            return true;
         }
         boolean consumed = consumedHome;
         if (event.getAction() == KeyEvent.ACTION_UP) consumedHome = false;
@@ -221,16 +247,23 @@ public class HomeModule implements TvModule {
     }
 
     private boolean consumedHome;
-    private static final long COALESCE_MS = 450;
-    private long lastRedirect = -1;
-    // A single press can arrive through the key filter, a system broadcast
-    // and a foreground change. Suppress only near-simultaneous duplicates.
-    private boolean redirect() {
-        long now = android.os.SystemClock.elapsedRealtime();
-        if (lastRedirect >= 0 && now - lastRedirect < COALESCE_MS) return true;
+
+    private void resetInput() {
+        consumedHome = false;
+        recovery.reset();
+    }
+
+    boolean canShow() {
+        PowerManager power = ctx.getSystemService(PowerManager.class);
+        KeyguardManager lock = ctx.getSystemService(KeyguardManager.class);
+        return enabled() && power != null && power.isInteractive()
+                && (lock == null || !lock.isKeyguardLocked());
+    }
+
+    boolean showNow() {
+        if (!canShow()) return false;
         try {
             launchHome(ctx);
-            lastRedirect = now;
             return true;
         } catch (RuntimeException unavailable) {
             return false;
@@ -244,16 +277,43 @@ public class HomeModule implements TvModule {
     // candidate as a factory surface or consume events when disabled.
     @Override public boolean onWindowForeground(String pkg) {
         if (!enabled() || pkg == null) return false;
-        if (pkg.equals(ctx.getPackageName())) return false;
-        if (!systemHomePackages().contains(pkg)) return false;
-        if (lastRedirect >= 0 && android.os.SystemClock.elapsedRealtime() - lastRedirect < COALESCE_MS) return false;
-        if (!redirect()) return false;
+        if (!isSystemHome(pkg)) {
+            recovery.otherWindow(pkg.equals(ctx.getPackageName()));
+            return false;
+        }
+        if (!recovery.systemHome()) return false;
         bump(KEY_BOUNCES);
         return true;
     }
 
+    boolean isSystemHome(String pkg) {
+        return pkg != null && !pkg.equals(ctx.getPackageName()) && systemHomePackages().contains(pkg);
+    }
+
+    // Read only the active root's package, never its text or subtree. Keep
+    // accessibility IPC off the main/key thread, especially during wake.
+    private final ExecutorService reader = Executors.newSingleThreadExecutor();
+    void inspectWindow(Consumer<String> result) {
+        reader.execute(() -> {
+            TvAccessibilityService service = TvAccessibilityService.instance;
+            String pkg = null;
+            if (service != null) {
+                try {
+                    AccessibilityNodeInfo node = service.getRootInActiveWindow();
+                    if (node != null) {
+                        try {
+                            CharSequence name = node.getPackageName();
+                            if (name != null) pkg = name.toString();
+                        } finally { node.recycle(); }
+                    }
+                } catch (RuntimeException unavailable) { /* service rebound */ }
+            }
+            result.accept(service == TvAccessibilityService.instance ? pkg : null);
+        });
+    }
+
     private Set<String> systemHomePackages() {
-        long now = android.os.SystemClock.elapsedRealtime();
+        long now = SystemClock.elapsedRealtime();
         if (systemHomePackages != null && now - cachedAt < 60000) return systemHomePackages;
         cachedAt = now;
         Set<String> out = new HashSet<>();

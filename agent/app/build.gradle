@@ -7,8 +7,8 @@ android {
         applicationId 'org.tvagent'
         minSdk 26
         targetSdk 34
-        versionCode 28
-        versionName '0.2.25'
+        versionCode 29
+        versionName '0.2.26'
         // Placeholder defaults; real values are entered on the TV in MainActivity.
         buildConfigField 'String', 'DEFAULT_RELAY_URL', '"ws://192.0.2.1:8765/ws"'
         buildConfigField 'String', 'DEFAULT_TOKEN', '""'
