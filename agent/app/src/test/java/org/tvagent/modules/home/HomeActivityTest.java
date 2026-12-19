@@ -102,6 +102,22 @@ public class HomeActivityTest {
         }
     }
 
+    @Test public void settingsButtonLaunchesTheSystemSettingsIntent() throws Exception {
+        seed(RuntimeEnvironment.getApplication());
+        try (var controller = Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a = controller.get();
+            View root = ready(a);
+            press(a, KeyEvent.KEYCODE_DPAD_UP);
+            press(a, KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertEquals("Настройки", ((TextView)root.findFocus()).getText().toString());
+            assertTrue(root.findFocus().performClick());
+            Intent target = Shadows.shadowOf(a).getNextStartedActivity();
+            assertNotNull(target);
+            assertEquals(android.provider.Settings.ACTION_SETTINGS, target.getAction());
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+        }
+    }
+
     @Test public void disabledDoesNotRender() {
         RuntimeEnvironment.getApplication().getSharedPreferences(HomeModule.PREFS,0)
                 .edit().putBoolean(HomeModule.KEY_ENABLED,false).commit();

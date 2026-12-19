@@ -2,6 +2,7 @@ package org.tvagent.modules.home;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -752,13 +753,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (isFinishing()) return;
         try {
             Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
-            PackageManager pm = getPackageManager();
-            for (android.content.pm.ResolveInfo ri : pm.queryIntentActivities(i,PackageManager.MATCH_SYSTEM_ONLY)) {
-                if (ri.activityInfo == null || !ri.activityInfo.exported ||
-                        getPackageName().equals(ri.activityInfo.packageName)) continue;
+            for (ComponentName target : new SystemHomes(this).components) {
                 try {
-                    startActivity(new Intent(i).setClassName(ri.activityInfo.packageName,
-                            ri.activityInfo.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                    startActivity(new Intent(i).setComponent(target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                     finish();
                     return;
                 } catch (RuntimeException ignored) { }

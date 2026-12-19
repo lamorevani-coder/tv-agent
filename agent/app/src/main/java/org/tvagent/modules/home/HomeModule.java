@@ -7,8 +7,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
-import android.content.pm.PackageManager;
-import android.content.pm.ResolveInfo;
 import android.os.Build;
 import android.os.PowerManager;
 import android.os.SystemClock;
@@ -19,9 +17,6 @@ import org.json.JSONObject;
 import org.tvagent.TvAccessibilityService;
 import org.tvagent.modules.TvModule;
 
-import java.util.HashSet;
-import java.util.List;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
@@ -63,7 +58,7 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.2"; }
+    @Override public String version() { return "0.2.3"; }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.
@@ -270,13 +265,19 @@ public class HomeModule implements TvModule {
         }
     }
 
-    private Set<String> systemHomePackages;
+    private SystemHomes targets;
     private long cachedAt;
 
     // Only redirect system launchers. Never treat a third-party HOME
     // candidate as a factory surface or consume events when disabled.
     @Override public boolean onWindowForeground(String pkg) {
         if (!enabled() || pkg == null) return false;
+        if (targets().settings.contains(pkg)) {
+            // Drop old wake requests too, even if a dream-stop broadcast or
+            // an accessibility read is still in flight. Physical Home stays live.
+            recovery.reset();
+            return false;
+        }
         if (!isSystemHome(pkg)) {
             recovery.otherWindow(pkg.equals(ctx.getPackageName()));
             return false;
@@ -287,7 +288,7 @@ public class HomeModule implements TvModule {
     }
 
     boolean isSystemHome(String pkg) {
-        return pkg != null && !pkg.equals(ctx.getPackageName()) && systemHomePackages().contains(pkg);
+        return pkg != null && targets().launchers.contains(pkg);
     }
 
     // Read only the active root's package, never its text or subtree. Keep
@@ -312,23 +313,13 @@ public class HomeModule implements TvModule {
         });
     }
 
-    private Set<String> systemHomePackages() {
+    private SystemHomes targets() {
         long now = SystemClock.elapsedRealtime();
-        if (systemHomePackages != null && now - cachedAt < 60000) return systemHomePackages;
-        cachedAt = now;
-        Set<String> out = new HashSet<>();
-        try {
-            Intent q = new Intent(Intent.ACTION_MAIN);
-            q.addCategory(Intent.CATEGORY_HOME);
-            List<ResolveInfo> rs = ctx.getPackageManager()
-                    .queryIntentActivities(q, PackageManager.MATCH_SYSTEM_ONLY);
-            for (ResolveInfo ri : rs) {
-                if (ri.activityInfo != null) out.add(ri.activityInfo.packageName);
-            }
-        } catch (Exception ignored) { }
-        out.remove(ctx.getPackageName());
-        systemHomePackages = out;
-        return out;
+        if (targets == null || now - cachedAt >= 60000) {
+            targets = new SystemHomes(ctx);
+            cachedAt = now;
+        }
+        return targets;
     }
 
     @Override public JSONObject describe() throws Exception {
