@@ -7,13 +7,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.Settings;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import org.json.JSONObject;
 
@@ -34,6 +32,7 @@ public class MainActivity extends Activity {
     private Pairing pairing;
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Runnable refresh = this::refreshLoop;
+    private final A11yRepair repair = new A11yRepair(this);
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -61,12 +60,7 @@ public class MainActivity extends Activity {
             stopService(new Intent(this, AgentService.class));
             startAgentService();
         });
-        findViewById(R.id.a11yButton).setOnClickListener(v -> {
-            try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
-            catch (RuntimeException unavailable) {
-                Toast.makeText(this, R.string.a11y_fallback, Toast.LENGTH_LONG).show();
-            }
-        });
+        findViewById(R.id.a11yButton).setOnClickListener(v -> repair.openSettings());
         findViewById(R.id.pairButton).setOnClickListener(v -> startPairing());
         findViewById(R.id.modulesButton).setOnClickListener(v ->
                 startActivity(new Intent(this, org.tvagent.modules.ModuleActivity.class)));
@@ -150,13 +144,34 @@ public class MainActivity extends Activity {
         super.onResume();
         inForeground = true;
         refreshLoop();
+        repair.resume();
+        returnFromRepair();
     }
 
     @Override protected void onPause() {
         inForeground = false;
+        repair.pause();
         // Do not keep scanning apps every second behind a newly opened screen.
         ui.removeCallbacks(refresh);
         super.onPause();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode,resultCode,data);
+        repair.result(requestCode);
+        returnFromRepair();
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        repair.focus(focused);
+        if (focused) returnFromRepair();
+    }
+
+    private void returnFromRepair() {
+        if (!repair.takeReturn()) return;
+        org.tvagent.modules.home.HomeButton button = findViewById(R.id.homeButton);
+        button.returnIfEnabled();
     }
 
     private void startAgentService() {

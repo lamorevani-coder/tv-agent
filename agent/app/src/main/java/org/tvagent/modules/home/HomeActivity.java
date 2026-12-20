@@ -8,6 +8,7 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import org.tvagent.R;
+import org.tvagent.A11yRepair;
 import org.tvagent.modules.ModuleActivity;
 import org.tvagent.modules.ModuleCatalog;
 import android.graphics.Typeface;
@@ -82,6 +83,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private boolean active, onTools, loaded, updating;
     private float sx, sy, unit;
     AlertDialog popup;
+    private final A11yRepair repair = new A11yRepair(this, () ->
+            !ambient && moving == null && heldKey == KeyEvent.KEYCODE_UNKNOWN
+                    && (popup == null || !popup.isShowing()));
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -132,6 +136,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (!enabled()) { exitToSystem(); return; }
         active = true;
         gallery.resume(true);
+        repair.resume();
         foreground = new WeakReference<>(this);
         prefs.registerOnSharedPreferenceChangeListener(this);
         if (sx > 0 && loaded) refresh();
@@ -163,6 +168,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override protected void onPause() {
         active = false;
+        repair.pause();
         cancelHold();
         moving = null;
         if (gallery != null) gallery.resume(false);
@@ -859,6 +865,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     @Override public void onWindowFocusChanged(boolean value) {
         super.onWindowFocusChanged(value);
         if (gallery!=null) gallery.onFocus(value);
+        repair.focus(value);
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode,resultCode,data);
+        repair.result(requestCode);
     }
 
     void setAmbient(boolean value) {
@@ -899,7 +911,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 getString(R.string.a11y_settings),getString(R.string.modules_title)},
                 (d,index) -> {
                     if (index==0) open(new Intent(Settings.ACTION_HOME_SETTINGS));
-                    if (index==3) open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    if (index==3) repair.openSettings();
                     if (index==4) startActivity(new Intent(this, ModuleActivity.class));
                     if (index==1) {
                         popup = dialog().setTitle("Сбросить порядок приложений?")

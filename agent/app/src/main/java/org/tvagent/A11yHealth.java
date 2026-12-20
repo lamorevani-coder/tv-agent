@@ -165,6 +165,7 @@ public final class A11yHealth {
      * alone is insufficient: wait for a readable active window off the UI thread. */
     static void onBound(Context ctx) {
         Context app = ctx.getApplicationContext();
+        A11yRepair.cancelNotice(app);
         maybeStartWatch(app);
         long start = Prefs.a11yWatchStartedAt(app);
         if (!current(app, start) || "recovered".equals(Prefs.a11yWatchStatus(app))) return;
@@ -201,6 +202,7 @@ public final class A11yHealth {
         else status = "connected_no_control";
         Prefs.recordA11yCheck(app, snap.toString(), status,
                 ok || last ? System.currentTimeMillis() : 0);
+        A11yRepair.sample(app,start,snap);
     }
 
     /** The recovery report for Capabilities / MainActivity, or null
@@ -214,6 +216,7 @@ public final class A11yHealth {
             o.put("status", Prefs.a11yWatchStatus(ctx));
             long started = Prefs.a11yWatchStartedAt(ctx);
             if (started > 0) o.put("started_at", started);
+            o.put("repair_settings_opened", A11yRepair.opened(ctx, started));
             long timeout = Prefs.a11yWatchTimeoutAt(ctx);
             if (timeout > 0) {
                 o.put("timeout_at", timeout);

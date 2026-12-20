@@ -75,6 +75,7 @@ public class HomeSettingsTest {
         register(STOCK, false, 0);
         module = new HomeModule(app) {
             @Override void inspectWindow(Consumer<String> result) { result.accept(root); }
+            @Override boolean canInspectWindow() { return root != null; }
         };
         module.handle("home.enable", new JSONObject());
     }
@@ -89,8 +90,61 @@ public class HomeSettingsTest {
         }
         assertEquals(0, module.handle("home.status", new JSONObject()).getInt("diag_bounces"));
         assertNull(next());
-        assertTrue(module.onWindowForeground(STOCK));
+        root = STOCK;
+        assertFalse(module.onWindowForeground(STOCK));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
         assertEquals(HomeActivity.class.getName(), next().getComponent().getClassName());
+    }
+
+    @Test public void delayedStockOrDialogEventsDuringManualRebindRespectSettings() {
+        root = SETTINGS;
+        module.onWindowForeground(SETTINGS);
+        module.onAccessibilityConnected();
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertFalse(module.onWindowForeground(STOCK));
+        app.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS).putExtra("reason","homekey"));
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(3, TimeUnit.SECONDS);
+        assertNull(next());
+        root = STOCK;
+        module.onWindowForeground(STOCK);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(HomeActivity.class.getName(), next().getComponent().getClassName());
+        assertNull(next());
+    }
+
+    @Test public void whileUnboundAnExplicitHomeSignalStillWorksButASpuriousWindowCannotLaunch() {
+        module.onWindowForeground(SETTINGS);
+        root = null;
+        module.onWindowForeground(STOCK);
+        Shadows.shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS);
+        assertNull(next());
+        app.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS).putExtra("reason","recentapps"));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertNull(next());
+        app.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS).putExtra("reason","homekey"));
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(HomeActivity.class.getName(), next().getComponent().getClassName());
+        assertNull(next());
+    }
+
+    @Test public void accessibilitySettingsOnlyPackageIsNotALauncher() {
+        String vendor = "vendor.special.panel";
+        register(vendor,false,0);
+        ResolveInfo target = new ResolveInfo();
+        Intent settings = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+        target.activityInfo = new ActivityInfo();
+        target.activityInfo.packageName = vendor;
+        target.activityInfo.name = vendor + ".Special";
+        target.activityInfo.applicationInfo = new ApplicationInfo();
+        target.activityInfo.applicationInfo.packageName = vendor;
+        target.activityInfo.applicationInfo.flags = ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_INSTALLED;
+        target.activityInfo.enabled = target.activityInfo.exported = true;
+        target.filter = new IntentFilter(settings.getAction());
+        Shadows.shadowOf(app.getPackageManager()).addResolveInfoForIntent(settings,target);
+        assertTrue(module.isSettings(vendor));
+        assertFalse(module.isSystemHome(vendor));
+        assertFalse(module.onWindowForeground(vendor));
+        assertNull(next());
     }
 
     @Test public void delayedCheckCannotKickUserOutOfSettings() {
