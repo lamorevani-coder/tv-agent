@@ -13,6 +13,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
@@ -60,8 +61,12 @@ public class MainActivity extends Activity {
             stopService(new Intent(this, AgentService.class));
             startAgentService();
         });
-        findViewById(R.id.a11yButton).setOnClickListener(v ->
-                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        findViewById(R.id.a11yButton).setOnClickListener(v -> {
+            try { startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)); }
+            catch (RuntimeException unavailable) {
+                Toast.makeText(this, R.string.a11y_fallback, Toast.LENGTH_LONG).show();
+            }
+        });
         findViewById(R.id.pairButton).setOnClickListener(v -> startPairing());
         // The install button is the guaranteed raise path for a
         // pending update: the click starts the system installer from
@@ -158,6 +163,16 @@ public class MainActivity extends Activity {
         else startService(svc);
     }
 
+    // The current service state always wins over a historical update timeout.
+    static int accessibilityHint(JSONObject health, JSONObject report, long now) {
+        if (health == null || health.optBoolean("service_connected")) return 0;
+        if (!health.optBoolean("secure_enabled")) return R.string.a11y_enable;
+        if (report != null && "pending".equals(report.optString("status"))
+                && report.optInt("for_version_code") == BuildConfig.VERSION_CODE
+                && now - report.optLong("started_at") < 10_000) return R.string.a11y_wait;
+        return R.string.a11y_reconnect;
+    }
+
     private void refreshLoop() {
         ui.postDelayed(refresh, 1000);
         Prefs p = Prefs.load(this);
@@ -171,16 +186,14 @@ public class MainActivity extends Activity {
         try {
             JSONObject caps = Capabilities.collect(this);
             JSONObject a11y = caps.optJSONObject("a11y");
+            int hint = accessibilityHint(a11y, caps.optJSONObject("a11y_recovery"), System.currentTimeMillis());
+            TextView guidance = findViewById(R.id.a11yHint);
+            if (hint != 0) guidance.setText(hint);
+            guidance.setVisibility(hint == 0 ? View.GONE : View.VISIBLE);
             if (a11y != null) {
-                sb.append("Accessibility: разрешение ").append(a11y.optBoolean("secure_enabled") ? "есть" : "НЕТ")
-                  .append(" · служба ").append(a11y.optBoolean("service_connected") ? "подключена" : "НЕ подключена")
-                  .append(" · управление ").append(a11y.optBoolean("control_ok") ? "работает" : "НЕ работает").append('\n');
-            } else {
-                sb.append("Accessibility включён: ").append(caps.optBoolean("accessibility_enabled")).append('\n');
-            }
-            JSONObject rec = caps.optJSONObject("a11y_recovery");
-            if (rec != null && !"recovered".equals(rec.optString("status"))) {
-                sb.append("Восстановление после обновления: ").append(rec.optString("status")).append('\n');
+                sb.append(a11y.optBoolean("secure_enabled") ? "Разрешение есть" : "Нет разрешения")
+                  .append(a11y.optBoolean("service_connected") ? " · служба подключена" : " · служба не подключена")
+                  .append(a11y.optBoolean("control_ok") ? " · управление работает" : " · окно недоступно").append('\n');
             }
             sb.append("Запускаемых приложений: ").append(caps.optJSONArray("launchable_apps") != null
                     ? caps.getJSONArray("launchable_apps").length() : 0);

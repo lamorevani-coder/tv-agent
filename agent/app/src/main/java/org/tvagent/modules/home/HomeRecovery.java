@@ -43,13 +43,25 @@ final class HomeRecovery {
         if (powerAt >= 0 && t < deadline) {
             // Screen, panel and unlock overlap. An unlock can arrive after
             // the final scheduled check was blocked by the keyguard.
-            if (waitingForUnlock) probe();
+            if ("accessibility_connected".equals(source)) {
+                // Invalidate any answer from the previous service. The new
+                // one may bind after our last probe but before the deadline.
+                // Keep the correction budget and any longer boot window.
+                generation++;
+                if (t + WAKE_CHECKS[WAKE_CHECKS.length - 1] + WATCH_MS >= deadline) {
+                    main.removeCallbacks(check);
+                    schedule(t, WAKE_CHECKS);
+                } else probe();
+            } else if (waitingForUnlock) probe();
             return;
         }
         cancel();
         powerAt = wokeAt = t;
         lastWake = source;
-        int[] checks = "startup".equals(source) ? BOOT_CHECKS : WAKE_CHECKS;
+        schedule(t, "startup".equals(source) ? BOOT_CHECKS : WAKE_CHECKS);
+    }
+
+    private void schedule(long t, int[] checks) {
         deadline = t + checks[checks.length - 1] + WATCH_MS;
         for (int delay : checks) main.postDelayed(check, delay);
     }

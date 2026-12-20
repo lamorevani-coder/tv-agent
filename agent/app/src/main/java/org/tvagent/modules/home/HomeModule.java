@@ -66,7 +66,11 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.5"; }
+    @Override public String version() { return "0.2.6"; }
+
+    @Override public void onAccessibilityConnected() {
+        if (enabled()) recovery.powerOn("accessibility_connected");
+    }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.

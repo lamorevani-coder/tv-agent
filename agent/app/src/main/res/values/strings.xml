@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="a11y_settings">Специальные возможности</string>
+    <string name="a11y_reconnect">Разрешение есть, но служба не подключилась. Откройте «Специальные возможности» → TV Agent. Выключите службу и включите снова.</string>
+    <string name="a11y_wait">После обновления ждём подключения службы TV Agent…</string>
+    <string name="a11y_enable">Чтобы управлять телевизором через агент, включите TV Agent в специальных возможностях.</string>
+    <string name="a11y_fallback">Откройте настройки телевизора → Специальные возможности → TV Agent.</string>
     <string name="home_enable">Включить EnterCord Home</string>
     <string name="home_open">Открыть EnterCord Home</string>
     <string name="home_open_failed">Не удалось открыть EnterCord Home. Попробуйте ещё раз.</string>

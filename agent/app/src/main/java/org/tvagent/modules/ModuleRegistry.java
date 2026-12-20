@@ -69,6 +69,14 @@ public final class ModuleRegistry {
         return false;
     }
 
+    /** A service can bind long after process creation and screen-on. */
+    public static void dispatchAccessibilityConnected() {
+        ensureInit();
+        for (TvModule m : MODULES) {
+            try { m.onAccessibilityConnected(); } catch (Exception ignored) { }
+        }
+    }
+
     /** Notify modules that a package became the foreground window. */
     public static void dispatchWindowForeground(String packageName) {
         ensureInit();

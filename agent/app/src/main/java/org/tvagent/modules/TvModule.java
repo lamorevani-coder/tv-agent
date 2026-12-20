@@ -36,6 +36,9 @@ public interface TvModule {
      *  consume it. Default: ignore everything. */
     default boolean onKeyEvent(KeyEvent event) { return false; }
 
+    /** Android has (re)bound the service. A readable window may follow later. */
+    default void onAccessibilityConnected() { }
+
     /** A different package just became the foreground window
      *  (TYPE_WINDOW_STATE_CHANGED, tracked by the core service).
      *  Modules that guard a surface — e.g. home watching for the

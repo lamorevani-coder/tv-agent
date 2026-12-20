@@ -12,7 +12,6 @@ import org.json.JSONObject;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Accessibility health, measured as three separate facts instead of
  *  one flag (0.2.25, Astra's diagnosis, verified in code):
@@ -30,16 +29,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   control_ok        — the bound service can read the active window,
  *                       i.e. control really works.
  *
- *  On this class of failure (TCL after a package replacement) the
- *  first fact stays true while the second dies: the toggle looks on,
- *  the binding is gone, and only the owner's re-toggle revives it.
- *  An app cannot re-bind itself — but it can measure exactly which
- *  fact broke, report it, and walk the owner to the one switch.
- *
- *  Watch: Updater.launchInstaller snapshots the pre-update health and
- *  arms the watch; after MY_PACKAGE_REPLACED the new build re-checks
- *  at +3/+10/+30/+60 s and stores a terminal recovery status that
- *  Capabilities reports to the relay. */
+ *  The installer only arms the baseline. The new build owns the 60 s
+ *  observation window. A timeout is a historical observation, not a
+ *  permanent verdict. Android alone binds the accessibility service. */
 public final class A11yHealth {
     private A11yHealth() { }
 
@@ -85,7 +77,7 @@ public final class A11yHealth {
         AccessibilityNodeInfo root = null;
         try {
             root = svc.getRootInActiveWindow();
-            return root != null;
+            return root != null && TvAccessibilityService.instance == svc;
         } catch (Exception e) {
             return false;
         } finally {
@@ -97,8 +89,11 @@ public final class A11yHealth {
         JSONObject o = new JSONObject();
         try {
             o.put("secure_enabled", secureEnabled(ctx));
-            o.put("service_connected", serviceConnected());
-            o.put("control_ok", controlOk());
+            TvAccessibilityService bound = TvAccessibilityService.instance;
+            boolean usable = bound != null && controlOk();
+            boolean same = bound != null && bound == TvAccessibilityService.instance;
+            o.put("service_connected", same);
+            o.put("control_ok", same && usable);
             o.put("connected_at", TvAccessibilityService.connectedAtMs);
             o.put("checked_at", System.currentTimeMillis());
         } catch (Exception ignored) { }
@@ -108,82 +103,122 @@ public final class A11yHealth {
     // ---------- the post-update watch ----------
 
     private static final long[] CHECK_OFFSETS_MS = {3_000, 10_000, 30_000, 60_000};
-    private static final AtomicBoolean WATCH_RUNNING = new AtomicBoolean(false);
-    private static ScheduledExecutorService exec;
+    private static final ScheduledExecutorService EXEC = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "a11y-watch");
+        t.setDaemon(true);
+        return t;
+    });
+    private static long scheduledStart;
 
-    /** Snapshot the current health as the pre-update baseline and arm
-     *  the watch for the given pending version. Called on every
-     *  installer raise; re-arming before the install only refreshes
-     *  the baseline. */
+    /** Called by the old build, before the owner confirms the installer. */
     public static void armWatch(Context ctx, int forVersionCode) {
-        try {
-            Prefs.saveA11yWatch(ctx, snapshot(ctx).toString(), forVersionCode,
-                    System.currentTimeMillis());
-        } catch (Exception ignored) { }
+        String pre = snapshot(ctx).toString();
+        synchronized (A11yHealth.class) {
+            scheduledStart = 0;
+            Prefs.saveA11yWatch(ctx, pre, forVersionCode, System.currentTimeMillis());
+        }
     }
 
-    /** Start the scheduled re-checks when the armed update has
-     *  actually landed (installed build >= armed version) and the
-     *  watch has not finished. Idempotent across the receiver and
-     *  AgentService both calling it. */
-    public static void maybeStartWatch(final Context ctx) {
-        final Context app = ctx.getApplicationContext();
-        if (Prefs.a11yWatchForCode(app) <= 0) return;
-        if (BuildConfig.VERSION_CODE < Prefs.a11yWatchForCode(app)) return; // not landed yet
-        if (Prefs.a11yWatchFinishedAt(app) > 0) return;
-        if (!WATCH_RUNNING.compareAndSet(false, true)) return;
-        final long armedAt = Prefs.a11yWatchArmedAt(app);
-        if (exec == null) {
-            exec = Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "a11y-watch");
-                t.setDaemon(true);
-                return t;
-            });
+    /** A sideload can replace us without going through the agent's installer. */
+    static synchronized void packageReplaced(Context ctx) {
+        if (Prefs.a11yWatchForCode(ctx) < BuildConfig.VERSION_CODE) {
+            Prefs.saveA11yWatch(ctx, "", BuildConfig.VERSION_CODE, 0);
         }
+        maybeStartWatch(ctx);
+    }
+
+    static synchronized long startIfNeeded(Context app, long now) {
+        if (Prefs.a11yWatchForCode(app) != BuildConfig.VERSION_CODE
+                || Prefs.a11yWatchFinishedAt(app) > 0) return 0;
+        long start = Prefs.a11yWatchStartedAt(app);
+        if (start == 0) {
+            start = now;
+            Prefs.startA11yWatch(app, start);
+        }
+        return start;
+    }
+
+    public static synchronized void maybeStartWatch(Context ctx) {
+        Context app = ctx.getApplicationContext();
         long now = System.currentTimeMillis();
-        boolean anyScheduled = false;
+        long start = startIfNeeded(app, now);
+        if (start == 0 || scheduledStart == start) return;
+        scheduledStart = start;
+        long elapsed = Math.max(0, now - start);
         for (int i = 0; i < CHECK_OFFSETS_MS.length; i++) {
-            final boolean last = i == CHECK_OFFSETS_MS.length - 1;
-            long delay = armedAt + CHECK_OFFSETS_MS[i] - now;
+            boolean last = i == CHECK_OFFSETS_MS.length - 1;
+            long delay = CHECK_OFFSETS_MS[i] - elapsed;
             if (delay < 0 && !last) continue;
-            if (delay < 0) delay = 0;
-            anyScheduled = true;
-            exec.schedule(() -> runCheck(app, last), delay, TimeUnit.MILLISECONDS);
+            EXEC.schedule(() -> {
+                if (!current(app, start) || Prefs.a11yWatchFinishedAt(app) > 0) return;
+                record(app, start, snapshot(app), last);
+            }, Math.max(0, delay), TimeUnit.MILLISECONDS);
         }
-        if (!anyScheduled) runCheck(app, true);
     }
 
-    private static void runCheck(Context app, boolean last) {
-        try {
-            JSONObject snap = snapshot(app);
-            String status;
-            if (snap.optBoolean("control_ok")) {
-                status = "recovered";
-            } else if (!last) {
-                status = "pending";
-            } else if (!snap.optBoolean("secure_enabled")) {
-                status = "disabled";
-            } else if (!snap.optBoolean("service_connected")) {
-                status = "enabled_not_connected";
-            } else {
-                status = "connected_no_control";
-            }
-            boolean terminal = !"pending".equals(status);
-            Prefs.recordA11yCheck(app, snap.toString(), status,
-                    terminal ? System.currentTimeMillis() : 0);
-            if (terminal) WATCH_RUNNING.set(false);
-        } catch (Exception ignored) { }
+    private static boolean current(Context app, long start) {
+        return start > 0 && Prefs.a11yWatchForCode(app) == BuildConfig.VERSION_CODE
+                && Prefs.a11yWatchStartedAt(app) == start;
+    }
+
+    /** A late bind may come from Android or from a manual toggle. A callback
+     * alone is insufficient: wait for a readable active window off the UI thread. */
+    static void onBound(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        maybeStartWatch(app);
+        long start = Prefs.a11yWatchStartedAt(app);
+        if (!current(app, start) || "recovered".equals(Prefs.a11yWatchStatus(app))) return;
+        for (long delay : new long[]{0, 1000, 3000, 8000}) {
+            EXEC.schedule(() -> {
+                if (current(app, start) && !"recovered".equals(Prefs.a11yWatchStatus(app))) {
+                    observe(app, snapshot(app));
+                }
+            }, delay, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static boolean usable(JSONObject snap) {
+        return snap.optBoolean("service_connected") && snap.optBoolean("control_ok");
+    }
+
+    /** Reuse the live sample from device.state or the visible status screen.
+     * A window can become readable long after both sets of timed checks. */
+    static void observe(Context ctx, JSONObject snap) {
+        if (usable(snap) && !"recovered".equals(Prefs.a11yWatchStatus(ctx))) {
+            record(ctx, Prefs.a11yWatchStartedAt(ctx), snap, false);
+        }
+    }
+
+    static synchronized void record(Context app, long start, JSONObject snap, boolean last) {
+        if (!current(app, start) || "recovered".equals(Prefs.a11yWatchStatus(app))) return;
+        boolean ok = usable(snap);
+        if (!ok && Prefs.a11yWatchFinishedAt(app) > 0) return;
+        String status;
+        if (ok) status = "recovered";
+        else if (!last) status = "pending";
+        else if (!snap.optBoolean("secure_enabled")) status = "disabled";
+        else if (!snap.optBoolean("service_connected")) status = "enabled_not_connected";
+        else status = "connected_no_control";
+        Prefs.recordA11yCheck(app, snap.toString(), status,
+                ok || last ? System.currentTimeMillis() : 0);
     }
 
     /** The recovery report for Capabilities / MainActivity, or null
      *  when no watch was ever armed. */
-    public static JSONObject recoveryReport(Context ctx) {
+    public static synchronized JSONObject recoveryReport(Context ctx) {
         if (Prefs.a11yWatchForCode(ctx) <= 0) return null;
         JSONObject o = new JSONObject();
         try {
             o.put("for_version_code", Prefs.a11yWatchForCode(ctx));
             o.put("armed_at", Prefs.a11yWatchArmedAt(ctx));
             o.put("status", Prefs.a11yWatchStatus(ctx));
+            long started = Prefs.a11yWatchStartedAt(ctx);
+            if (started > 0) o.put("started_at", started);
+            long timeout = Prefs.a11yWatchTimeoutAt(ctx);
+            if (timeout > 0) {
+                o.put("timeout_at", timeout);
+                o.put("timeout_status", Prefs.a11yWatchTimeoutStatus(ctx));
+            }
             String pre = Prefs.a11yWatchPre(ctx);
             if (!pre.isEmpty()) o.put("pre_update", new JSONObject(pre));
             String last = Prefs.a11yWatchLast(ctx);

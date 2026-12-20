@@ -734,9 +734,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void systemMenu() {
         popup = dialog().setTitle("EnterCord Home").setItems(new String[]{
-                "Выбор главного экрана","Вернуть избранное из раскладки","Выключить EnterCord Home"},
+                "Выбор главного экрана","Вернуть избранное из раскладки","Выключить EnterCord Home",
+                getString(R.string.a11y_settings)},
                 (d,index) -> {
                     if (index==0) open(new Intent(Settings.ACTION_HOME_SETTINGS));
+                    if (index==3) open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                     if (index==1) {
                         prefs.edit().remove(PINS).apply();
                         refresh();
