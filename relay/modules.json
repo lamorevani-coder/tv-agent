@@ -1,0 +1,26 @@
+[
+  {
+    "id": "home", "engine": "home", "revision": 1, "min_api": 26,
+    "name": "EnterCord Home",
+    "description": "Домашний экран с избранным и быстрым доступом. Для перехвата кнопки Home нужны специальные возможности.",
+    "labels": ["Избранное", "Быстрый доступ", "Все приложения"]
+  },
+  {
+    "id": "media", "engine": "media", "revision": 1, "min_api": 26,
+    "name": "Плеер",
+    "description": "Воспроизводит видео по команде агента. Примените настройки, чтобы при следующем запуске появилась панель управления с пульта.",
+    "controls": true
+  },
+  {
+    "id": "shelf.cinema", "engine": "shelf", "revision": 1, "min_api": 26,
+    "name": "Кино и сериалы",
+    "description": "Отдельный ряд онлайн-кинотеатров в EnterCord Home. Показывает только установленные приложения.",
+    "packages": ["tv.okko.androidtv", "ru.kinopoisk.tv", "ru.ivi.tv", "ru.ivi.client", "com.netflix.ninja", "com.amazon.amazonvideo.livingroom", "com.disney.disneyplus"]
+  },
+  {
+    "id": "shelf.music", "engine": "shelf", "revision": 1, "min_api": 26,
+    "name": "Музыка",
+    "description": "Отдельный ряд музыкальных приложений в EnterCord Home.",
+    "packages": ["com.spotify.tv.android", "com.google.android.youtube.tvmusic", "ru.yandex.music.tv", "com.amazon.music.tv"]
+  }
+]

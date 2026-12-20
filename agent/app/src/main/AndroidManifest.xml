@@ -58,7 +58,11 @@
             </intent-filter>
         </activity>
 
-        <!-- Built-in stream player (v0.2.5): renders HLS inside the agent
+        <activity android:name=".modules.ModuleActivity" android:exported="false"
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <!-- Player module: renders HLS inside the agent
              (media.play / media.stop). Not exported — only the agent's own
              service may open it. singleTop: a repeated media.play while the
              player is open switches the stream via onNewIntent. -->

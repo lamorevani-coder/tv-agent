@@ -11,6 +11,7 @@ import android.view.WindowManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.tvagent.modules.ModuleRegistry;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -40,6 +41,9 @@ public final class Capabilities {
             caps.put("screen", screen);
 
             caps.put("launchable_apps", new JSONArray(launchableApps(ctx)));
+            caps.put("module_api", 1);
+            caps.put("module_engines", ModuleRegistry.engines());
+            caps.put("active_modules", ModuleRegistry.active(ctx));
             JSONObject health = A11yHealth.snapshot(ctx);
             caps.put("accessibility_enabled", health.optBoolean("secure_enabled")
                     || health.optBoolean("service_connected"));

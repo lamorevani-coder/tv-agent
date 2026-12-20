@@ -52,7 +52,16 @@ built-in player, UI navigation and screenshots; a second, independent agent
 connected with only a written brief and drove a third-party app end-to-end
 on its first attempt.
 
-Agent version: **0.2.22** (protocol v1, additive). The TV's experience
+Agent source version **0.3.0** adds an owner-controlled [module catalog](agent/MODULES.md).
+The agent reports device facts and supported module types. The relay filters
+[module offers](relay/modules.json) for that device. The owner chooses locally
+in **TV Agent → Модули**. Home and the player use the same registry. Each
+optional app shelf has its own ID and revision. New shelves and compatible
+settings travel as data over WSS, with no second app or APK replacement.
+New native capabilities still require a signed agent update. The [protocol](relay/PROTOCOL.md)
+describes the local-only module switches and the relay rollout.
+
+The TV's experience
 file (`knowledge.md`) lives on the TV itself, inside the agent app —
 agents read it before driving the device and append what they learn;
 for guarded devices the relay enforces the read as a technical

@@ -27,6 +27,9 @@ public interface TvModule {
     /** Module version, reported in device.state next to the agent's. */
     String version();
 
+    /** A local selection. Availability from the relay never implies consent. */
+    boolean enabled();
+
     /** Handle one action in this module's namespace. Returns the result
      *  object for the reply; throw Exception with a "module_error: ..."
      *  message for an honest error. Returning null means "not mine". */
@@ -50,6 +53,7 @@ public interface TvModule {
         JSONObject d = new JSONObject();
         d.put("id", id());
         d.put("version", version());
+        d.put("enabled", enabled());
         return d;
     }
 }

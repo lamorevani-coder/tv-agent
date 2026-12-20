@@ -68,6 +68,8 @@ public class MainActivity extends Activity {
             }
         });
         findViewById(R.id.pairButton).setOnClickListener(v -> startPairing());
+        findViewById(R.id.modulesButton).setOnClickListener(v ->
+                startActivity(new Intent(this, org.tvagent.modules.ModuleActivity.class)));
         // The install button is the guaranteed raise path for a
         // pending update: the click starts the system installer from
         // this Activity's context, which Android never suppresses.

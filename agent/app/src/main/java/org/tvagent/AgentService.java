@@ -19,6 +19,7 @@ import android.view.KeyEvent;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.tvagent.modules.ModuleRegistry;
+import org.tvagent.modules.ModuleCatalog;
 
 import java.util.concurrent.TimeUnit;
 
@@ -36,7 +37,7 @@ public class AgentService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private OkHttpClient client;
-    private WebSocket ws;
+    private volatile WebSocket ws;
     private long backoffMs = 1000;
     private boolean stopped = false;
     private Prefs prefs;
@@ -45,14 +46,8 @@ public class AgentService extends Service {
      *  install button can raise the installer through it (and report
      *  the update_offered event) instead of a bare intent. */
     public static volatile Updater updaterInstance;
-    /** The running service itself, so PlayerActivity can report its
-     *  playback events (media_started / media_stopped / media_error)
-     *  to the relay over this service's WebSocket — the same static
-     *  bridge pattern as updaterInstance. */
-    public static volatile AgentService instance;
-
-    /** Static bridge for PlayerActivity's playback events. */
-    public static void sendPlayerEvent(String name, JSONObject data) {
+    private static volatile AgentService instance;
+    public static void sendModuleEvent(String name, JSONObject data) {
         AgentService svc = instance;
         if (svc != null) svc.sendEvent(name, data);
     }
@@ -133,13 +128,14 @@ public class AgentService extends Service {
                     hello.put("model", Build.MODEL);
                     hello.put("token", prefs.token);
                     hello.put("capabilities", Capabilities.collect(AgentService.this));
+                    hello.put("module_hash", ModuleCatalog.hash(AgentService.this));
                     webSocket.send(hello.toString());
                     status = "hello sent, waiting for relay";
                 } catch (Exception e) { status = "hello error: " + e.getMessage(); }
                 heartbeat();
             }
             @Override public void onMessage(WebSocket webSocket, String text) {
-                handle(text);
+                if (!stopped && webSocket == ws) handle(text);
             }
             @Override public void onFailure(WebSocket webSocket, Throwable t, Response r) {
                 status = "disconnected: " + t.getMessage();
@@ -183,9 +179,35 @@ public class AgentService extends Service {
         }, "payload-fetch").start();
     }
 
+    /** Re-check eligibility when the owner opens Modules after installing an app. */
+    public static void refreshModules() {
+        AgentService service = instance;
+        if (service != null && service.ws != null) {
+            WebSocket socket = service.ws;
+            new Thread(() -> {
+                try {
+                    JSONArray apps = new JSONArray(Capabilities.launchableApps(service));
+                    if (instance == service && socket == service.ws) service.sendPing(socket, apps);
+                } catch (RuntimeException ignored) { }
+            }, "module-apps").start();
+        }
+    }
+
+    private void sendPing(WebSocket socket, JSONArray apps) {
+        try {
+            JSONObject message = new JSONObject().put("type", "ping")
+                    .put("active_modules", ModuleRegistry.active(this))
+                    .put("module_hash", ModuleCatalog.hash(this));
+            if (apps != null) message.put("launchable_apps", apps);
+            socket.send(message.toString());
+        } catch (Exception ignored) { }
+    }
+
     private final Runnable ping = new Runnable() {
         @Override public void run() {
-            if (ws != null) { ws.send("{\"type\":\"ping\"}"); heartbeat(); }
+            if (ws == null) return;
+            sendPing(ws, null);
+            heartbeat();
         }
     };
     private void heartbeat() { main.removeCallbacks(ping); main.postDelayed(ping, 30000); }
@@ -203,6 +225,10 @@ public class AgentService extends Service {
         try {
             JSONObject msg = new JSONObject(text);
             String type = msg.optString("type", "");
+            if (("hello_ok".equals(type) || "pong".equals(type)) && msg.has("module_catalog")
+                    && prefs.relayUrl.startsWith("wss://")) {
+                ModuleCatalog.receive(this, msg.optJSONObject("module_catalog"));
+            }
             if ("hello_ok".equals(type)) {
                 status = "connected (registered)";
                 JSONObject payload = msg.optJSONObject("payload");
@@ -317,22 +343,6 @@ public class AgentService extends Service {
                 case "media.play_pause": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, action);
                 case "media.next": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_NEXT, action);
                 case "media.prev": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_PREVIOUS, action);
-                case "media.play": {
-                    // Built-in player (v0.2.5): the agent renders the
-                    // stream itself — external players silently reject
-                    // a foreign VIEW intent with an HLS URL.
-                    String url = args.optString("url", "");
-                    if (url.isEmpty()) return err(r, "missing_url");
-                    Intent pi = new Intent(this, PlayerActivity.class);
-                    pi.putExtra("url", url);
-                    pi.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(pi);
-                    return ok(r, new JSONObject().put("playing", true));
-                }
-                case "media.stop": {
-                    boolean stopped = PlayerActivity.stopFromCommand();
-                    return ok(r, new JSONObject().put("stopped", stopped));
-                }
                 case "device.state": {
                     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
                     JSONObject st = new JSONObject();
@@ -354,9 +364,6 @@ public class AgentService extends Service {
                     r2.put("count", apps.length());
                     return ok(r, r2);
                 }
-                case "media.status": {
-                    return ok(r, PlayerActivity.statusJson());
-                }
                 case "knowledge.read": {
                     // The TV's memory file lives on the TV (v0.2.14);
                     // the relay only routes this command.
@@ -373,13 +380,16 @@ public class AgentService extends Service {
                 default: {
                     // Modules own their namespaces ("<id>.*"); the core
                     // routes and stays ignorant of what a module does.
-                    JSONObject modResult = ModuleRegistry.handle(this, action, args);
+                    JSONObject modResult = ModuleRegistry.remote(this, action, args);
                     if (modResult != null) return ok(r, modResult);
                     return err(r, "unknown_action");
                 }
             }
         } catch (Exception e) {
-            try { r.put("ok", false); r.put("error", "agent_error: " + e.getMessage()); } catch (Exception ignored) {}
+            try {
+                r.put("ok", false);
+                r.put("error", "missing_url".equals(e.getMessage()) ? "missing_url" : "agent_error: " + e.getMessage());
+            } catch (Exception ignored) { }
             return r;
         }
     }

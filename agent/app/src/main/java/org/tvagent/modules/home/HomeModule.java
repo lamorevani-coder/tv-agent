@@ -66,7 +66,7 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.6"; }
+    @Override public String version() { return "0.3.0"; }
 
     @Override public void onAccessibilityConnected() {
         if (enabled()) recovery.powerOn("accessibility_connected");
@@ -192,7 +192,7 @@ public class HomeModule implements TvModule {
         return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
     }
 
-    public boolean enabled() { return prefs().getBoolean(KEY_ENABLED, false); }
+    @Override public boolean enabled() { return prefs().getBoolean(KEY_ENABLED, false); }
 
     /** The stored layout JSON, or null when the server never pushed one. */
     public String layoutJson() { return prefs().getString(KEY_LAYOUT, null); }
@@ -382,7 +382,6 @@ public class HomeModule implements TvModule {
 
     @Override public JSONObject describe() throws Exception {
         JSONObject d = TvModule.super.describe();
-        d.put("enabled", enabled());
         d.put("has_layout", layoutJson() != null);
         return d;
     }

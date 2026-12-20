@@ -10,6 +10,8 @@ import android.graphics.Color;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import org.tvagent.R;
+import org.tvagent.modules.ModuleActivity;
+import org.tvagent.modules.ModuleCatalog;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -303,7 +305,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         layout = new HomeLayout(prefs.getString(HomeModule.KEY_LAYOUT,"{}"), prefs.getString(PINS,null));
         brand.setText(layout.title);
         tools.get(0).setText(filter.isEmpty() ? "Поиск" : "Сброс");
-        rows = layout.shelves(apps, filter);
+        rows = layout.shelves(apps, filter, ModuleCatalog.homeLabels(this),
+                ModuleCatalog.selectedShelves(this));
         grid = new HomeGrid();
         int row = 0, col = 0;
         for (int i=0; i<rows.size(); i++) {
@@ -735,10 +738,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private void systemMenu() {
         popup = dialog().setTitle("EnterCord Home").setItems(new String[]{
                 "Выбор главного экрана","Вернуть избранное из раскладки","Выключить EnterCord Home",
-                getString(R.string.a11y_settings)},
+                getString(R.string.a11y_settings),getString(R.string.modules_title)},
                 (d,index) -> {
                     if (index==0) open(new Intent(Settings.ACTION_HOME_SETTINGS));
                     if (index==3) open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                    if (index==4) startActivity(new Intent(this, ModuleActivity.class));
                     if (index==1) {
                         prefs.edit().remove(PINS).apply();
                         refresh();

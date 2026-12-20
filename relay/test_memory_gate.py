@@ -67,8 +67,11 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
     async def test_handoff(self):
         t=(await self.cmd('knowledge.read'))['session']
         results=await asyncio.gather(*(self.cmd('ui.click',t,text='private search') for _ in range(2)))
-        self.assertEqual([x['memory'] for x in results],['verified','known'])
-        self.assertEqual(self.calls.count('knowledge.append'),1)
+        # Commands require an explicit handoff. No activity history belongs in TV memory.
+        self.assertTrue(all(x['ok'] and x['handoff_required'] for x in results))
+        self.assertEqual(self.calls.count('ui.click'),2)
+        self.assertEqual(self.calls.count('knowledge.append'),0)
+        self.assertEqual(self.notes,'initial\n')
         self.assertNotIn('private search',self.notes)
         self.assertFalse((await self.cmd('knowledge.finish',t))['ok'])
         t2=(await self.cmd('knowledge.read'))['session']
@@ -82,9 +85,14 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
         await self.cmd('nav.down',t)
         args=dict(title='Guide',section='Приложения',author='tester',text='Use the Guide tab first')
         self.assertFalse((await self.cmd('knowledge.append',t,**dict(args,text='https://invalid.test')))['ok'])
+        self.assertNotIn('knowledge.append',self.calls)
         self.lose=True
-        self.assertFalse((await self.cmd('knowledge.append',t,**args))['ok'])
-        self.assertEqual((await self.cmd('ui.click',t))['memory'],'verification_pending')
+        missed=await self.cmd('knowledge.append',t,**args)
+        self.assertFalse(missed['ok'])
+        self.assertEqual(missed['result']['memory'],'verification_pending')
+        self.assertTrue((await self.cmd('ui.click',t))['handoff_required'])
+        self.assertEqual(self.calls.count('knowledge.append'),1)
+        self.assertFalse((await self.cmd('knowledge.finish',t))['ok'])
         self.assertEqual(self.calls.count('ui.click'),1)
         self.lose=False
         for status in ('verified','known'):

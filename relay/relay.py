@@ -40,6 +40,7 @@ Run:  .venv/bin/python relay.py --port 8765
 import argparse, asyncio, hashlib, json, os, secrets, sys, time, uuid
 from aiohttp import web
 from memory_gate import MemoryGate, error as memory_error
+from module_catalog import offer as module_offer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 REGISTRY = os.path.join(BASE, "devices.json")
@@ -121,10 +122,19 @@ def build_profile(report):
     streams = report.get("audio_streams") or []
     screen = report.get("screen") or {}
     width = screen.get("width") or 0
-    a11y = bool(report.get("accessibility_enabled"))
+    health = report.get("a11y")
+    a11y = (bool(health.get("service_connected") and health.get("control_ok"))
+            if isinstance(health, dict) else bool(report.get("accessibility_enabled")))
     actions = ["device.state", "device.apps", "app.launch", "app.youtube_search",
-               "media.play", "media.stop", "media.status", "update.check",
+               "media.status", "update.check",
                "knowledge.read", "knowledge.append"]
+    enabled = report.get("active_modules")
+    if report.get("module_api") != 1 or (isinstance(enabled, list) and "media" in enabled):
+        actions += ["media.play", "media.stop"]
+    if report.get("module_api") == 1:
+        actions += ["home.status"]
+        if isinstance(enabled, list) and "home" in enabled:
+            actions += ["home.show", "home.move"]
     if "music" in streams:
         actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
                     "media.play_pause", "media.next", "media.prev"]
@@ -188,6 +198,7 @@ class Relay:
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
         device_id = None
+        module_client = False
         try:
             async for msg in ws:
                 if msg.type != web.WSMsgType.TEXT:
@@ -211,14 +222,39 @@ class Relay:
                     save_registry(self.registry)
                     self.conns[device_id] = ws
                     reply = {"type": "hello_ok", "device_id": device_id}
+                    report = data.get("capabilities")
+                    module_client = isinstance(report, dict) and report.get("module_api") == 1
+                    if module_client:
+                        catalog = module_offer(report, data.get("module_hash"))
+                        if catalog:
+                            reply["module_catalog"] = catalog
                     payload = current_payload()
                     if payload:
                         reply["payload"] = payload
                     await ws.send_json(reply)
                 elif mtype == "ping":
-                    if device_id in self.registry:
-                        self.registry[device_id]["last_seen"] = time.time()
-                    await ws.send_json({"type": "pong"})
+                    pong = {"type": "pong"}
+                    if self.conns.get(device_id) is ws:
+                        entry = self.registry[device_id]
+                        entry["last_seen"] = time.time()
+                        if module_client:
+                            report = entry.get("capabilities") or {}
+                            apps = data.get("launchable_apps")
+                            if (isinstance(apps, list) and len(apps) <= 1024
+                                    and all(isinstance(s, str) and len(s) <= 255 for s in apps)
+                                    and apps != report.get("launchable_apps")):
+                                report["launchable_apps"] = apps
+                                entry["profile"] = build_profile(report)
+                            active = data.get("active_modules")
+                            if (isinstance(active, list) and len(active) <= 26
+                                    and all(isinstance(s, str) and len(s) <= 40 for s in active)
+                                    and active != report.get("active_modules")):
+                                report["active_modules"] = active
+                                entry["profile"] = build_profile(report)
+                            catalog = module_offer(report, data.get("module_hash"))
+                            if catalog:
+                                pong["module_catalog"] = catalog
+                    await ws.send_json(pong)
                 elif mtype == "event":
                     # Agent lifecycle events (self-update etc.): log only.
                     line = "%s event device=%s name=%s data=%s" % (

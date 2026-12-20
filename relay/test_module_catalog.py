@@ -1,0 +1,118 @@
+import hashlib
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from aiohttp.test_utils import TestClient, TestServer
+
+import module_catalog
+import relay
+
+
+def facts(*apps):
+    return dict(module_api=1, api_level=30, module_engines=["home", "media", "shelf"],
+                active_modules=[], launchable_apps=list(apps))
+
+
+def ids(packet):
+    return [entry["id"] for entry in json.loads(packet["body"])]
+
+
+class CatalogTests(unittest.TestCase):
+    def test_device_selection(self):
+        for report in [None, {}, dict(api_level=30), dict(facts(), module_api=2),
+                       dict(facts(), launchable_apps=None)]:
+            self.assertIsNone(module_catalog.offer(report))
+        self.assertEqual(ids(module_catalog.offer(facts())), ["home", "media"])
+        self.assertEqual(ids(module_catalog.offer(facts("ru.ivi.client"))), ["home", "media", "shelf.cinema"])
+        self.assertEqual(ids(module_catalog.offer(facts("com.spotify.tv.android"))), ["home", "media", "shelf.music"])
+        self.assertEqual(ids(module_catalog.offer(dict(facts("tv.okko.androidtv"),
+                                                     module_engines=["media", "shelf"]))), ["media"])
+        self.assertEqual(ids(module_catalog.offer(dict(facts(), api_level=25))), [])
+
+    def test_profile_separates_grant_from_live_control_and_respects_choice(self):
+        caps = dict(facts(), accessibility_enabled=True,
+                    a11y=dict(service_connected=False, control_ok=False))
+        actions = relay.build_profile(caps)["supported_actions"]
+        self.assertNotIn("ui.tree", actions)
+        self.assertNotIn("media.play", actions)
+        self.assertNotIn("home.show", actions)
+        caps.update(active_modules=["media", "home"], a11y=dict(service_connected=True, control_ok=True))
+        self.assertTrue({"ui.tree", "media.play", "home.show"} <= set(relay.build_profile(caps)["supported_actions"]))
+        self.assertIn("media.play", relay.build_profile({})["supported_actions"])
+
+    def test_failure_does_not_replace_catalog(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "modules.json"
+            with patch.object(module_catalog, "CATALOG", path):
+                for invalid in [None, "[", "{}", "[null]", "0" * 70000]:
+                    if invalid is not None:
+                        path.write_text(invalid)
+                    self.assertIsNone(module_catalog.offer(facts()))
+
+
+class WebSocketTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for change in (patch.dict(os.environ, RELAY_API_KEY="test"),
+                       patch.multiple(relay, REGISTRY=tmp.name + "/devices.json", current_payload=lambda: None)):
+            change.start()
+            self.addCleanup(change.stop)
+        relay.save_registry({"A": {"token": "test-token"}})
+        self.client = TestClient(TestServer(relay.make_app()))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.ws = await self.client.ws_connect("/ws")
+        self.addAsyncCleanup(self.ws.close)
+
+    async def hello(self, caps, token="test-token"):
+        await self.ws.send_json(dict(type="hello", device_id="A", token=token, capabilities=caps))
+        return await self.ws.receive_json()
+
+    async def test_old_agent_unchanged(self):
+        self.assertNotIn("module_catalog", await self.hello({"api_level": 30}))
+        await self.ws.send_json({"type": "ping"})
+        self.assertEqual(await self.ws.receive_json(), {"type": "pong"})
+
+    async def test_opening_modules_with_newly_installed_apps(self):
+        first = (await self.hello(facts()))["module_catalog"]
+        self.assertNotIn("shelf.music", ids(first))
+        await self.ws.send_json(dict(type="ping", module_hash=first["sha256"],
+                                     launchable_apps=["com.spotify.tv.android"]))
+        new = (await self.ws.receive_json())["module_catalog"]
+        self.assertIn("shelf.music", ids(new))
+        self.assertNotIn("shelf.cinema", ids(new))
+
+    async def test_unauthenticated_device_gets_no_catalog(self):
+        await self.ws.send_json({"type": "ping"})
+        self.assertNotIn("module_catalog", await self.ws.receive_json())
+        self.assertEqual((await self.hello(facts(), "wrong"))["type"], "error")
+
+    async def test_offers_refresh_without_reconnecting_or_updating_apk(self):
+        msg = await self.hello(facts("tv.okko.androidtv"))
+        packet = msg["module_catalog"]
+        self.assertEqual(hashlib.sha256(packet["body"].encode()).hexdigest(), packet["sha256"])
+        self.assertIn("shelf.cinema", ids(packet))
+        self.assertNotIn("shelf.music", ids(packet))
+        ping = dict(type="ping", module_hash=packet["sha256"], active_modules=["home"])
+        await self.ws.send_json(ping)
+        self.assertEqual(await self.ws.receive_json(), {"type": "pong"})
+        r = await self.client.get("/devices", headers={"X-Api-Key": "test"})
+        profile = (await r.json())["devices"][0]["profile"]
+        self.assertIn("home.show", profile["supported_actions"])
+        self.assertNotIn("media.play", profile["supported_actions"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "modules.json"
+            definitions = json.loads(module_catalog.CATALOG.read_text(encoding="utf-8"))
+            definitions.append(dict(definitions[2], id="shelf.new", name="Новый ряд"))
+            path.write_text(json.dumps(definitions))
+            with patch.object(module_catalog, "CATALOG", path):
+                await self.ws.send_json(ping)
+                update = await self.ws.receive_json()
+                self.assertEqual(update["type"], "pong")
+                self.assertIn("shelf.new", ids(update["module_catalog"]))
+                self.assertNotIn("payload", update)
