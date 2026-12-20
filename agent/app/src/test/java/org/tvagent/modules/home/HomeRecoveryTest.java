@@ -6,6 +6,7 @@ import android.app.Application;
 import android.app.KeyguardManager;
 import android.content.Intent;
 import android.os.Looper;
+import android.view.Display;
 import android.view.KeyEvent;
 
 import org.json.JSONObject;
@@ -256,6 +257,170 @@ public class HomeRecoveryTest {
         assertFalse(key(KeyEvent.ACTION_UP));
         assertFalse(module.onWindowForeground(STOCK));
         send(Intent.ACTION_CLOSE_SYSTEM_DIALOGS);
+        quiet();
+    }
+
+    @Test public void standbyWithNoHomeKeyDreamOrWindowEvent() throws Exception {
+        send(Intent.ACTION_SCREEN_OFF);
+        root = STOCK;
+        send(Intent.ACTION_SCREEN_ON);
+        idle(50);
+        launched();
+        root = app.getPackageName();
+        idle(30_000);
+        quiet();
+        assertEquals(1, module.handle("home.status", new JSONObject()).getInt("diag_wake_launches"));
+    }
+
+    @Test public void displayEdgeWorksWithoutScreenBroadcastAndIgnoresModeChanges() throws Exception {
+        root = STOCK;
+        module.displayState(Display.STATE_ON);
+        idle(100);
+        quiet();
+        module.displayState(Display.STATE_OFF);
+        module.displayState(Display.STATE_ON);
+        idle(50);
+        launched();
+        assertEquals("display_on", module.handle("home.status",new JSONObject()).getString("diag_last_wake"));
+        module.onWindowForeground("video.player");
+        module.displayState(Display.STATE_ON);
+        idle(30_000);
+        quiet();
+    }
+
+    @Test public void trailingDreamStopCannotCancelWakeOrOverrideSettings() {
+        root = "com.android.systemui";
+        send(Intent.ACTION_SCREEN_ON);
+        send(Intent.ACTION_DREAMING_STOPPED);
+        root = STOCK;
+        idle(250);
+        launched();
+        module.onWindowForeground("com.android.tv.settings");
+        idle(30_000);
+        quiet();
+    }
+
+    @Test public void staleLauncherEventDuringWakeIsVerifiedAgainstRealWindow() {
+        send(Intent.ACTION_SCREEN_ON);
+        root = "video.player";
+        module.onWindowForeground(STOCK);
+        idle(5000);
+        quiet();
+    }
+
+    @Test public void unlockingAfterFinalBlockedProbeRechecksRightAway() {
+        KeyguardManager km = app.getSystemService(KeyguardManager.class);
+        Shadows.shadowOf(km).setKeyguardLocked(true);
+        root = STOCK;
+        send(Intent.ACTION_SCREEN_ON);
+        idle(9600);
+        quiet();
+        Shadows.shadowOf(km).setKeyguardLocked(false);
+        send(Intent.ACTION_USER_PRESENT);
+        idle(100);
+        launched();
+    }
+
+    @Test public void serviceCanBecomeReadableLateDuringWake() {
+        send(Intent.ACTION_SCREEN_ON);
+        idle(1200);
+        root = "com.android.systemui";
+        module.onWindowForeground(root);
+        idle(1800);
+        quiet();
+        root = STOCK;
+        idle(2300);
+        launched();
+        quiet();
+    }
+
+    @Test public void enabledColdProcessRecoversAnAlreadyVisibleLauncher() {
+        // The module is recreated AFTER the television sent SCREEN_ON.
+        new HomeModule(app) {
+            @Override boolean isSystemHome(String pkg) { return STOCK.equals(pkg); }
+            @Override void inspectWindow(Consumer<String> result) { result.accept(root); }
+        };
+        idle(10_000);
+        quiet();
+        root = STOCK;
+        idle(6300);
+        launched();
+        quiet();
+    }
+
+    @Test public void unlockWithNoNewScreenEvent() {
+        KeyguardManager km = app.getSystemService(KeyguardManager.class);
+        Shadows.shadowOf(km).setKeyguardLocked(true);
+        root = STOCK;
+        send(Intent.ACTION_SCREEN_ON);
+        idle(30_000);
+        quiet();
+        Shadows.shadowOf(km).setKeyguardLocked(false);
+        send(Intent.ACTION_USER_PRESENT);
+        idle(60);
+        launched();
+    }
+
+    @Test public void exhaustedTransitionDoesNotBlockALaterStandaloneWindow() {
+        for (int i=0; i<10; i++) {
+            module.onWindowForeground(STOCK);
+            idle(110);
+        }
+        launched(); launched(); launched(); quiet();
+        idle(6000);
+        assertTrue(module.onWindowForeground(STOCK));
+        launched();
+    }
+
+    @Test public void duplicateWakeSignalsShareABoundedBudget() {
+        root = STOCK;
+        send(Intent.ACTION_SCREEN_ON);
+        idle(50);
+        for (int i=0; i<12; i++) {
+            send(Intent.ACTION_USER_PRESENT);
+            idle(170);
+        }
+        idle(30_000);
+        launched(); launched(); launched(); quiet();
+        int done = reads;
+        idle(60_000);
+        assertEquals(done, reads);
+        assertTrue(reads <= 9);
+    }
+
+    @Test public void wakeRespectsAppsHdmiSettingsAndDisabledState() throws Exception {
+        for (String pkg : new String[]{"video.player", "com.tcl.tvinput", "com.android.tv.settings",
+                "third.party.launcher", "org.tvagent"}) {
+            send(Intent.ACTION_SCREEN_OFF);
+            root = pkg;
+            send(Intent.ACTION_SCREEN_ON);
+            idle(1500);
+            quiet();
+        }
+        module.handle("home.disable", new JSONObject());
+        int before = reads;
+        root = STOCK;
+        send(Intent.ACTION_SCREEN_ON);
+        send(Intent.ACTION_USER_PRESENT);
+        idle(30_000);
+        assertEquals(before, reads);
+        quiet();
+    }
+
+    @Test public void screenOffAndAppSwitchDiscardLateWakeResults() {
+        delay = true;
+        send(Intent.ACTION_SCREEN_ON);
+        idle(100);
+        assertNotNull(response);
+        Consumer<String> old = response;
+        send(Intent.ACTION_SCREEN_OFF);
+        send(Intent.ACTION_SCREEN_ON);
+        idle(100);
+        assertNotSame(old, response);
+        old.accept(STOCK);
+        module.onWindowForeground("video.player");
+        response.accept(STOCK);
+        idle(30_000);
         quiet();
     }
 }
