@@ -28,9 +28,11 @@ final class SystemHomes {
         settings.add("com.tcl.settings");
         PackageManager pm = context.getPackageManager();
         try {
-            for (ResolveInfo ri : pm.queryIntentActivities(
-                    new Intent(Settings.ACTION_SETTINGS), PackageManager.MATCH_SYSTEM_ONLY)) {
-                if (ri.activityInfo != null) settings.add(ri.activityInfo.packageName);
+            for (String action : new String[]{Settings.ACTION_SETTINGS, Settings.ACTION_ACCESSIBILITY_SETTINGS}) {
+                for (ResolveInfo ri : pm.queryIntentActivities(
+                        new Intent(action), PackageManager.MATCH_SYSTEM_ONLY)) {
+                    if (ri.activityInfo != null) settings.add(ri.activityInfo.packageName);
+                }
             }
             Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
             for (ResolveInfo ri : pm.queryIntentActivities(home, PackageManager.MATCH_SYSTEM_ONLY)) {

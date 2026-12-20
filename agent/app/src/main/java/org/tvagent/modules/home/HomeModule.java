@@ -66,7 +66,7 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.3.1"; }
+    @Override public String version() { return "0.3.2"; }
 
     @Override public void onAccessibilityConnected() {
         if (enabled()) recovery.powerOn("accessibility_connected");
@@ -325,10 +325,10 @@ public class HomeModule implements TvModule {
     // candidate as a factory surface or consume events when disabled.
     @Override public boolean onWindowForeground(String pkg) {
         if (!enabled() || pkg == null) return false;
-        if (targets().settings.contains(pkg)) {
+        if (isSettings(pkg)) {
             // Drop old wake requests too, even if a dream-stop broadcast or
             // an accessibility read is still in flight. Physical Home stays live.
-            recovery.reset();
+            recovery.settingsWindow();
             return false;
         }
         if (!isSystemHome(pkg)) {
@@ -343,6 +343,12 @@ public class HomeModule implements TvModule {
     boolean isSystemHome(String pkg) {
         return pkg != null && targets().launchers.contains(pkg);
     }
+
+    boolean isSettings(String pkg) {
+        return pkg != null && targets().settings.contains(pkg);
+    }
+
+    boolean canInspectWindow() { return TvAccessibilityService.instance != null; }
 
     static boolean isTransientWindow(String pkg) {
         return "android".equals(pkg) || "com.android.systemui".equals(pkg);

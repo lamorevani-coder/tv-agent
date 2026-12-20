@@ -6,6 +6,7 @@ import android.os.SystemClock;
 
 import org.json.JSONException;
 import org.json.JSONObject;
+import org.tvagent.A11yRepair;
 
 /** Main-looper state for one Home transition. A successful startActivity()
  * only queues an intent. It does not mean that our window won focus. */
@@ -24,15 +25,30 @@ final class HomeRecovery {
     private int inspecting = -1;
     private long lastStockEvent = -1, powerAt = -1;
     private boolean waitingForUnlock;
+    private long verifyUntil;
+    private boolean settingsVisible;
     private int wakeChecks, wakeLaunches;
     private String lastWake = "none";
 
     HomeRecovery(HomeModule module) { this.module = module; }
 
     void reset() {
+        verifyUntil = 0;
+        settingsVisible = false;
         dreaming = homeUnderDream = stockUnderDream = false;
         lastRequest = wokeAt = -1;
         cancel();
+    }
+
+    void settingsWindow() {
+        reset();
+        // Android can replay a window event for the launcher below a panel.
+        // A subsequent bind or wake must not forget which surface we left.
+        settingsVisible = true;
+    }
+
+    private boolean verifyStock() {
+        return settingsVisible || now() < verifyUntil || A11yRepair.settingsPending();
     }
 
     /** Power events are only requests to look. They never authorize a launch
@@ -40,6 +56,9 @@ final class HomeRecovery {
     void powerOn(String source) {
         long t = now();
         if (dreaming || !module.enabled()) return;
+        // A binder may deliver old window events even after a fresh probe
+        // has seen the panel and cancelled the boot checks.
+        if ("accessibility_connected".equals(source)) verifyUntil = t + WATCH_MS;
         if (powerAt >= 0 && t < deadline) {
             // Screen, panel and unlock overlap. An unlock can arrive after
             // the final scheduled check was blocked by the keyguard.
@@ -107,12 +126,23 @@ final class HomeRecovery {
     boolean physicalHome() {
         // Never deduplicate a new physical press against an earlier signal.
         if (!request()) return false;
+        verifyUntil = 0;
+        settingsVisible = false;
         watch();
         return true;
     }
 
     void dialogHome() {
         if (lastRequest >= 0 && now() - lastRequest < DUPLICATE_DIALOG_MS) return;
+        if (verifyStock() && module.canInspectWindow()) {
+            // A close-dialog broadcast is weaker than an actual key. Re-read
+            // the active root before acting on it over a settings panel.
+            if (deadline == 0 || now() >= deadline) watch();
+            probe();
+            return;
+        }
+        // While Android has not bound the service, reason=homekey can be
+        // the only signal the TV sends for a deliberate Home press.
         if (request()) watch();
     }
 
@@ -123,6 +153,10 @@ final class HomeRecovery {
     }
 
     void otherWindow(boolean ownPackage, boolean transientWindow) {
+        if (!transientWindow && settingsVisible) {
+            settingsVisible = false;
+            verifyUntil = now() + WATCH_MS;
+        }
         if (powerAt >= 0 && (transientWindow || ownPackage)) {
             generation++; // discard a read started underneath a newer window
             return;
@@ -142,7 +176,7 @@ final class HomeRecovery {
         boolean fresh = lastStockEvent < 0 || t - lastStockEvent >= WATCH_MS;
         if (deadline == 0 || (t >= deadline && (fresh || corrections == 0))) watch();
         lastStockEvent = t;
-        if (powerAt >= 0) {
+        if (powerAt >= 0 || verifyStock()) {
             // Window events can be stale during boot. Check the real active
             // root even if the package in this event looked like Google TV.
             if (fresh) probe();
@@ -196,13 +230,18 @@ final class HomeRecovery {
         waitingForUnlock = !module.canShow();
         if (waitingForUnlock) return;
         int ticket = generation;
+        long panel = A11yRepair.settingsGeneration();
         inspecting = ticket;
         if (powerAt >= 0) wakeChecks++;
         module.inspectWindow(pkg -> main.post(() -> {
             if (inspecting == ticket) inspecting = -1;
-            if (ticket != generation || now() >= deadline || HomeActivity.focused()
+            if (ticket != generation || panel != A11yRepair.settingsGeneration()
+                    || now() >= deadline || HomeActivity.focused()
                     || !module.canShow()) return;
-            if (module.isSystemHome(pkg)) correct();
+            if (module.isSystemHome(pkg)) {
+                if (correct()) settingsVisible = false;
+            }
+            else if (module.isSettings(pkg)) settingsWindow();
             else if (pkg != null && !(powerAt >= 0 && HomeModule.isTransientWindow(pkg))) cancel();
         }));
     }

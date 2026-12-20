@@ -44,6 +44,11 @@ public final class HomeButton extends Button implements SharedPreferences.OnShar
         setText(enabledInPrefs() ? R.string.home_open : R.string.home_enable);
     }
 
+    /** A settings return is never consent to enable the launcher. */
+    public void returnIfEnabled() {
+        if (enabledInPrefs()) openHome();
+    }
+
     private void openHome() {
         // Same main-thread handlers as the relay, with no network or role request.
         boolean newlyEnabled = false;
