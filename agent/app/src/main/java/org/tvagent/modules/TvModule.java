@@ -27,6 +27,9 @@ public interface TvModule {
     /** Module version, reported in device.state next to the agent's. */
     String version();
 
+    /** A local selection. Availability from the relay never implies consent. */
+    boolean enabled();
+
     /** Handle one action in this module's namespace. Returns the result
      *  object for the reply; throw Exception with a "module_error: ..."
      *  message for an honest error. Returning null means "not mine". */
@@ -35,6 +38,9 @@ public interface TvModule {
     /** Physical key event from the accessibility service. Return true to
      *  consume it. Default: ignore everything. */
     default boolean onKeyEvent(KeyEvent event) { return false; }
+
+    /** Android has (re)bound the service. A readable window may follow later. */
+    default void onAccessibilityConnected() { }
 
     /** A different package just became the foreground window
      *  (TYPE_WINDOW_STATE_CHANGED, tracked by the core service).
@@ -47,6 +53,7 @@ public interface TvModule {
         JSONObject d = new JSONObject();
         d.put("id", id());
         d.put("version", version());
+        d.put("enabled", enabled());
         return d;
     }
 }

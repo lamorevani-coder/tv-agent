@@ -37,6 +37,19 @@ public class HomeLayoutTest {
         assertTrue(layout.shelves(new LinkedHashMap<>(),"").isEmpty());
     }
 
+    @Test public void moduleRowsRespectLocalPinsInstalledAppsAndSearch() throws Exception {
+        HomeLayout layout = new HomeLayout("{}", "['app.test1']");
+        JSONObject row = new JSONObject("{id:'shelf.sports',name:'Спорт',packages:['app.test2','missing','app.test2']}");
+        List<HomeLayout.Shelf> shelves = layout.shelves(apps(), "",
+                new JSONArray("['Мои','Быстрый доступ','Список']"), java.util.Collections.singletonList(row));
+        assertEquals("Мои", shelves.get(0).title);
+        assertEquals("shelf.sports", shelves.get(1).id);
+        assertEquals(1, shelves.get(1).items.size());
+        assertEquals("app.test2", shelves.get(1).items.get(0).pkg);
+        assertEquals("Список", shelves.get(2).title);
+        assertEquals(1, layout.shelves(apps(), "елки", null, java.util.Collections.singletonList(row)).size());
+    }
+
     @Test public void invalidLayoutNeverReplacesValidOne() throws Exception {
         HomeModule module = new HomeModule(org.robolectric.RuntimeEnvironment.getApplication());
         JSONObject layout = new JSONObject().put("title","Мой дом");

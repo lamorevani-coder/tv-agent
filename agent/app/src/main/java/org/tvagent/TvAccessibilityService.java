@@ -20,11 +20,14 @@ public class TvAccessibilityService extends AccessibilityService {
     public static volatile long connectedAtMs = 0;
 
     @Override public void onServiceConnected() {
-        instance = this;
+        super.onServiceConnected();
         connectedAtMs = System.currentTimeMillis();
+        instance = this;
         // This service may be the first component up in a fresh process;
         // the module registry must not depend on AgentService's timing.
         ModuleRegistry.init(this);
+        A11yHealth.onBound(this);
+        ModuleRegistry.dispatchAccessibilityConnected();
     }
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event != null && event.getPackageName() != null

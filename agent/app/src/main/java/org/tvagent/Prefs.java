@@ -78,6 +78,9 @@ public final class Prefs {
     private static final String K_A11Y_PRE      = "a11y_watch_pre";
     private static final String K_A11Y_FOR      = "a11y_watch_for_code";
     private static final String K_A11Y_ARMED    = "a11y_watch_armed_at";
+    private static final String K_A11Y_STARTED  = "a11y_watch_started_at";
+    private static final String K_A11Y_TIMEOUT  = "a11y_watch_timeout_status";
+    private static final String K_A11Y_TIMEOUT_AT = "a11y_watch_timeout_at";
     private static final String K_A11Y_LAST     = "a11y_watch_last";
     private static final String K_A11Y_STATUS   = "a11y_watch_status";
     private static final String K_A11Y_FINISHED = "a11y_watch_finished_at";
@@ -87,6 +90,9 @@ public final class Prefs {
             .putString(K_A11Y_PRE, preJson == null ? "" : preJson)
             .putInt(K_A11Y_FOR, forCode)
             .putLong(K_A11Y_ARMED, armedAt)
+            .remove(K_A11Y_STARTED)
+            .remove(K_A11Y_TIMEOUT)
+            .remove(K_A11Y_TIMEOUT_AT)
             .putString(K_A11Y_LAST, "")
             .putString(K_A11Y_STATUS, "armed")
             .putLong(K_A11Y_FINISHED, 0)
@@ -94,11 +100,32 @@ public final class Prefs {
     }
 
     public static void recordA11yCheck(Context ctx, String lastJson, String status, long finishedAt) {
-        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+        SharedPreferences sp = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        SharedPreferences.Editor edit = sp.edit()
             .putString(K_A11Y_LAST, lastJson == null ? "" : lastJson)
             .putString(K_A11Y_STATUS, status == null ? "" : status)
-            .putLong(K_A11Y_FINISHED, finishedAt)
-            .apply();
+            .putLong(K_A11Y_FINISHED, finishedAt);
+        if (finishedAt > 0 && !"recovered".equals(status) && !sp.contains(K_A11Y_TIMEOUT_AT)) {
+            edit.putString(K_A11Y_TIMEOUT, status).putLong(K_A11Y_TIMEOUT_AT, finishedAt);
+        }
+        edit.apply();
+    }
+
+    static void startA11yWatch(Context ctx, long startedAt) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putLong(K_A11Y_STARTED, startedAt).putString(K_A11Y_STATUS, "pending").apply();
+    }
+
+    static long a11yWatchStartedAt(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong(K_A11Y_STARTED, 0);
+    }
+
+    static String a11yWatchTimeoutStatus(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_A11Y_TIMEOUT, "");
+    }
+
+    static long a11yWatchTimeoutAt(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong(K_A11Y_TIMEOUT_AT, 0);
     }
 
     public static String a11yWatchPre(Context ctx) {

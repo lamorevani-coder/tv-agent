@@ -9,9 +9,12 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.MediaController;
 import android.widget.VideoView;
 
 import org.json.JSONObject;
+import org.tvagent.modules.ModuleCatalog;
+import org.tvagent.modules.media.MediaModule;
 
 /** Built-in stream player (v0.2.5): renders an HLS/HTTP stream INSIDE
  *  the thin client instead of handing the URL to a third-party player.
@@ -60,6 +63,7 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        if (!MediaModule.canPlay(this)) { finish(); return; }
         instance = this;
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
@@ -75,6 +79,11 @@ public class PlayerActivity extends Activity {
         lp.gravity = Gravity.CENTER;
         root.addView(video, lp);
         setContentView(root);
+        if (ModuleCatalog.playerControls(this)) {
+            MediaController controls = new MediaController(this);
+            controls.setAnchorView(video);
+            video.setMediaController(controls);
+        }
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN
                         | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -120,6 +129,7 @@ public class PlayerActivity extends Activity {
     }
 
     private void play(Intent intent) {
+        if (!MediaModule.canPlay(this)) { finish(); return; }
         String url = intent != null ? intent.getStringExtra("url") : null;
         if (url == null || url.isEmpty()) { finish(); return; }
         currentUrl = url;
@@ -158,7 +168,7 @@ public class PlayerActivity extends Activity {
     }
 
     private void emit(String name, JSONObject data) {
-        AgentService.sendPlayerEvent(name, data);
+        AgentService.sendModuleEvent(name, data);
     }
 
     /** scheme://host of a URL — never the path: the stream address

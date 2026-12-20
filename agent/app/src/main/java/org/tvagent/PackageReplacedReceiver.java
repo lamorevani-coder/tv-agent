@@ -24,9 +24,7 @@ public class PackageReplacedReceiver extends BroadcastReceiver {
             // done: clear its stored state (this receiver already runs
             // the NEW build's code, so BuildConfig is the new version).
             Updater.sweepPending(context);
-            // If the old build armed the a11y watch at install time,
-            // the new build now runs the scheduled recovery checks.
-            A11yHealth.maybeStartWatch(context);
+            A11yHealth.packageReplaced(context);
             Intent svc = new Intent(context, AgentService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(svc);
             else context.startService(svc);

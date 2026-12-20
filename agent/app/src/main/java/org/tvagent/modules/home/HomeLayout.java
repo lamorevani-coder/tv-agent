@@ -99,26 +99,42 @@ final class HomeLayout {
     }
 
     List<Shelf> shelves(Map<String,Entry> apps, String query) {
+        return shelves(apps, query, null, java.util.Collections.emptyList());
+    }
+
+    List<Shelf> shelves(Map<String,Entry> apps, String query, JSONArray labels,
+                        List<JSONObject> modules) {
         List<Shelf> result = new ArrayList<>();
         String filter = normalized(query);
         if (filter.isEmpty()) {
-            Shelf favorites = new Shelf("pins", "Избранное", HomeGrid.COLS);
+            Shelf favorites = new Shelf("pins", labels == null ? "Избранное" : labels.optString(0), HomeGrid.COLS);
             for (String id : pins) if (apps.containsKey(id)) favorites.items.add(apps.get(id));
             if (!favorites.items.isEmpty()) result.add(favorites);
             // The v1 contract only launches the app. No claim to resume a specific film.
-            Shelf quick = new Shelf("continue", "Быстрый доступ", HomeGrid.WIDE);
+            Shelf quick = new Shelf("continue", labels == null ? "Быстрый доступ" : labels.optString(1), HomeGrid.WIDE);
             for (String id : shortcuts.keySet()) {
                 Entry e = apps.get(id);
                 if (e != null) quick.items.add(new Entry(id,
                         shortcuts.get(id).isEmpty() ? e.name : shortcuts.get(id)));
             }
             if (!quick.items.isEmpty()) result.add(quick);
+            for (JSONObject module : modules) {
+                Shelf row = new Shelf(module.optString("id"), module.optString("name"), HomeGrid.COLS);
+                JSONArray packages = module.optJSONArray("packages");
+                Set<String> seen = new LinkedHashSet<>();
+                for (int i = 0; packages != null && i < packages.length(); i++) {
+                    String id = packages.optString(i);
+                    if (apps.containsKey(id) && seen.add(id)) row.items.add(apps.get(id));
+                }
+                if (!row.items.isEmpty()) result.add(row);
+            }
         }
+        String all = labels == null ? "Все приложения" : labels.optString(2);
         Shelf grid = null;
         for (Entry app : apps.values()) {
             if (!app.search.contains(filter)) continue;
             if (grid == null || grid.items.size() == HomeGrid.COLS) {
-                grid = new Shelf("apps", filter.isEmpty() ? "Все приложения" : "Результаты", HomeGrid.COLS);
+                grid = new Shelf("apps", filter.isEmpty() ? all : "Результаты", HomeGrid.COLS);
                 result.add(grid);
             }
             grid.items.add(app);

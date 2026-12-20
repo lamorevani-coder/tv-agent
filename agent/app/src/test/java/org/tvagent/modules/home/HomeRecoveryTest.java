@@ -260,6 +260,55 @@ public class HomeRecoveryTest {
         quiet();
     }
 
+    @Test public void lateAccessibilityBindChecksStockAfterStartupWindowClosed() {
+        send(Intent.ACTION_SCREEN_ON);
+        idle(30_000);
+        quiet();
+        root = STOCK;
+        module.onAccessibilityConnected();
+        idle(50);
+        launched();
+        quiet();
+    }
+
+    @Test public void serviceCanBindDuringLastWakeCheckBeforeRootIsReadable() {
+        send(Intent.ACTION_SCREEN_ON);
+        idle(9_200);
+        module.onAccessibilityConnected();
+        idle(90);
+        quiet();
+        root = STOCK;
+        idle(500);
+        launched();
+        root = "video.player";
+        idle(30_000);
+        quiet();
+    }
+
+    @Test public void serviceRebindInvalidatesWindowReadFromPreviousService() {
+        delay = true;
+        send(Intent.ACTION_SCREEN_ON);
+        Consumer<String> oldService = response;
+        delay = false;
+        root = "com.android.tv.settings";
+        module.onAccessibilityConnected();
+        oldService.accept(STOCK);
+        idle(10_000);
+        quiet();
+    }
+
+    @Test public void accessibilityReconnectCannotStealSettingsOrEnableHome() throws Exception {
+        root = "com.android.tv.settings";
+        module.onAccessibilityConnected();
+        idle(2500);
+        quiet();
+        module.handle("home.disable", new JSONObject());
+        root = STOCK;
+        module.onAccessibilityConnected();
+        idle(30_000);
+        quiet();
+    }
+
     @Test public void standbyWithNoHomeKeyDreamOrWindowEvent() throws Exception {
         send(Intent.ACTION_SCREEN_OFF);
         root = STOCK;

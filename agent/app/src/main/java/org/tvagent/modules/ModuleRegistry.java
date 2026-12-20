@@ -6,6 +6,7 @@ import android.view.KeyEvent;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.tvagent.modules.home.HomeModule;
+import org.tvagent.modules.media.MediaModule;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -32,6 +33,7 @@ public final class ModuleRegistry {
         if (initialised) return;
         initialised = true;
         MODULES.add(new HomeModule(appContext));
+        MODULES.add(new MediaModule(appContext));
         // Future modules register here, one line each.
     }
 
@@ -58,6 +60,39 @@ public final class ModuleRegistry {
         return null;
     }
 
+    /** Owner switches are local. A command may query the state but cannot opt the TV in. */
+    public static JSONObject remote(Context ctx, String action, JSONObject args) throws Exception {
+        init(ctx);
+        for (TvModule m : MODULES) {
+            if (action.equals(m.id() + ".enable") || action.equals(m.id() + ".disable"))
+                throw new Exception("module_error: owner_choice_required");
+            if (action.startsWith(m.id() + ".") && !m.enabled() && !action.equals(m.id() + ".status"))
+                throw new Exception("module_error: " + m.id() + "_disabled");
+        }
+        return handle(ctx, action, args);
+    }
+
+    static List<TvModule> local(Context ctx) {
+        init(ctx);
+        return new ArrayList<>(MODULES);
+    }
+
+    public static JSONArray engines() {
+        return new JSONArray().put("home").put("media").put("shelf");
+    }
+
+    public static JSONArray active(Context ctx) {
+        JSONArray out = new JSONArray();
+        for (TvModule m : local(ctx)) {
+            if (!m.enabled()) continue;
+            out.put(m.id());
+            if ("home".equals(m.id())) {
+                for (JSONObject e : ModuleCatalog.selectedShelves(ctx)) out.put(e.optString("id"));
+            }
+        }
+        return out;
+    }
+
     /** Offer a physical key event to every module. */
     public static boolean dispatchKeyEvent(KeyEvent event) {
         ensureInit();
@@ -67,6 +102,14 @@ public final class ModuleRegistry {
             } catch (Exception ignored) { }
         }
         return false;
+    }
+
+    /** A service can bind long after process creation and screen-on. */
+    public static void dispatchAccessibilityConnected() {
+        ensureInit();
+        for (TvModule m : MODULES) {
+            try { m.onAccessibilityConnected(); } catch (Exception ignored) { }
+        }
     }
 
     /** Notify modules that a package became the foreground window. */
@@ -80,8 +123,22 @@ public final class ModuleRegistry {
     /** Module inventory for device.state: [{id, version, ...status}]. */
     public static JSONArray describe() {
         JSONArray out = new JSONArray();
+        boolean home = false;
         for (TvModule m : MODULES) {
-            try { out.put(m.describe()); } catch (Exception ignored) { }
+            if ("home".equals(m.id())) home = m.enabled();
+            try {
+                ModuleCatalog.Entry item = ModuleCatalog.installed(appContext, m.id());
+                out.put(m.describe().put("revision", item == null ? 0 : item.revision));
+            } catch (Exception ignored) { }
+        }
+        if (appContext != null) {
+            for (ModuleCatalog.Entry e : ModuleCatalog.installedShelves(appContext).values()) {
+                boolean selected = ModuleCatalog.selected(appContext, e.id);
+                try {
+                    out.put(new JSONObject().put("id", e.id).put("revision", e.revision)
+                            .put("selected", selected).put("enabled", selected && home));
+                } catch (Exception ignored) { }
+            }
         }
         return out;
     }

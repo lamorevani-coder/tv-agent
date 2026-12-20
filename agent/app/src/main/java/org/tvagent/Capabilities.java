@@ -11,6 +11,7 @@ import android.view.WindowManager;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.tvagent.modules.ModuleRegistry;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -40,8 +41,14 @@ public final class Capabilities {
             caps.put("screen", screen);
 
             caps.put("launchable_apps", new JSONArray(launchableApps(ctx)));
-            caps.put("accessibility_enabled", isOurAccessibilityEnabled(ctx));
-            caps.put("a11y", A11yHealth.snapshot(ctx));
+            caps.put("module_api", 1);
+            caps.put("module_engines", ModuleRegistry.engines());
+            caps.put("active_modules", ModuleRegistry.active(ctx));
+            JSONObject health = A11yHealth.snapshot(ctx);
+            caps.put("accessibility_enabled", health.optBoolean("secure_enabled")
+                    || health.optBoolean("service_connected"));
+            caps.put("a11y", health);
+            A11yHealth.observe(ctx, health);
             JSONObject recovery = A11yHealth.recoveryReport(ctx);
             if (recovery != null) caps.put("a11y_recovery", recovery);
             caps.put("audio_streams", new JSONArray(audioStreams(ctx)));
@@ -91,15 +98,6 @@ public final class Capabilities {
         }
         Collections.sort(out);
         return out;
-    }
-
-    /** "Enabled" in the owner's sense: granted in Settings OR the
-     *  service is bound right now. The pre-0.2.25 implementation
-     *  compared the long component name with getId()'s short
-     *  flattened form and silently degraded to the instance check;
-     *  the exact three facts live in A11yHealth / the "a11y" field. */
-    static boolean isOurAccessibilityEnabled(Context ctx) {
-        return A11yHealth.secureEnabled(ctx) || TvAccessibilityService.instance != null;
     }
 
     static List<String> audioStreams(Context ctx) {
