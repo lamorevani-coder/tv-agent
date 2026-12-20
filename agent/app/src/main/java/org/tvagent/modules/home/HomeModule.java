@@ -7,9 +7,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.view.Display;
 import android.view.KeyEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -55,10 +59,14 @@ public class HomeModule implements TvModule {
         recovery = new HomeRecovery(this);
         prefs().registerOnSharedPreferenceChangeListener(enabledListener);
         registerDialogReceiver();
+        observeDisplay();
+        // BootReceiver starts the agent, but SCREEN_ON may have happened
+        // before this process existed. Wait for a readable window locally.
+        if (enabled()) recovery.powerOn("startup");
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.2.4"; }
+    @Override public String version() { return "0.2.5"; }
 
     // Diagnostics (module prefs): which delivery paths actually reach
     // this module on the device — measured, not theorised.
@@ -76,6 +84,10 @@ public class HomeModule implements TvModule {
             String action = intent.getAction();
             if (Intent.ACTION_SCREEN_OFF.equals(action)) {
                 resetInput();
+            } else if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                recovery.powerOn("screen_on");
+            } else if (Intent.ACTION_USER_PRESENT.equals(action)) {
+                recovery.powerOn("user_present");
             } else if (Intent.ACTION_DREAMING_STARTED.equals(action)) {
                 recovery.dreamStarted();
             } else if (Intent.ACTION_DREAMING_STOPPED.equals(action)) {
@@ -96,12 +108,49 @@ public class HomeModule implements TvModule {
             filter.addAction(Intent.ACTION_DREAMING_STARTED);
             filter.addAction(Intent.ACTION_DREAMING_STOPPED);
             filter.addAction(Intent.ACTION_SCREEN_OFF);
+            filter.addAction(Intent.ACTION_SCREEN_ON);
+            filter.addAction(Intent.ACTION_USER_PRESENT);
             ctx.registerReceiver(dialogReceiver, filter);
             dialogRegistered = true;
             prefs().edit().putInt(KEY_DIALOG_REG, 1).apply();
         } catch (Exception e) {
             prefs().edit().putInt(KEY_DIALOG_REG, -1).apply();
         }
+    }
+
+    // The panel can wake without a change in Android's interactive state.
+    // Only watch OFF/doze -> ON edges, never refresh-rate or HDR changes.
+    private boolean panelAsleep;
+
+    private void observeDisplay() {
+        DisplayManager manager = ctx.getSystemService(DisplayManager.class);
+        if (manager == null) return;
+        try {
+            Display panel = manager.getDisplay(Display.DEFAULT_DISPLAY);
+            if (panel != null) displayState(panel.getState());
+            manager.registerDisplayListener(new DisplayManager.DisplayListener() {
+                @Override public void onDisplayChanged(int id) {
+                    if (id != Display.DEFAULT_DISPLAY) return;
+                    Display current = manager.getDisplay(id);
+                    if (current != null) displayState(current.getState());
+                }
+                @Override public void onDisplayAdded(int id) { onDisplayChanged(id); }
+                @Override public void onDisplayRemoved(int id) {
+                    if (id == Display.DEFAULT_DISPLAY) displayState(Display.STATE_OFF);
+                }
+            }, new Handler(Looper.getMainLooper()));
+        } catch (RuntimeException unavailable) {
+            panelAsleep = false; // broadcasts still work
+        }
+    }
+
+    void displayState(int state) {
+        if (state == Display.STATE_UNKNOWN) return;
+        boolean asleep = state != Display.STATE_ON && state != Display.STATE_VR;
+        if (asleep == panelAsleep) return;
+        panelAsleep = asleep;
+        if (asleep) resetInput();
+        else if (enabled()) recovery.powerOn("display_on");
     }
 
     private void bump(String key) {
@@ -251,7 +300,7 @@ public class HomeModule implements TvModule {
     boolean canShow() {
         PowerManager power = ctx.getSystemService(PowerManager.class);
         KeyguardManager lock = ctx.getSystemService(KeyguardManager.class);
-        return enabled() && power != null && power.isInteractive()
+        return enabled() && !panelAsleep && power != null && power.isInteractive()
                 && (lock == null || !lock.isKeyguardLocked());
     }
 
@@ -279,7 +328,7 @@ public class HomeModule implements TvModule {
             return false;
         }
         if (!isSystemHome(pkg)) {
-            recovery.otherWindow(pkg.equals(ctx.getPackageName()));
+            recovery.otherWindow(pkg.equals(ctx.getPackageName()), isTransientWindow(pkg));
             return false;
         }
         if (!recovery.systemHome()) return false;
@@ -289,6 +338,10 @@ public class HomeModule implements TvModule {
 
     boolean isSystemHome(String pkg) {
         return pkg != null && targets().launchers.contains(pkg);
+    }
+
+    static boolean isTransientWindow(String pkg) {
+        return "android".equals(pkg) || "com.android.systemui".equals(pkg);
     }
 
     // Read only the active root's package, never its text or subtree. Keep
@@ -315,7 +368,8 @@ public class HomeModule implements TvModule {
 
     private SystemHomes targets() {
         long now = SystemClock.elapsedRealtime();
-        if (targets == null || now - cachedAt >= 60000) {
+        // PackageManager can still be populating the HOME list at boot.
+        if (targets == null || now - cachedAt >= (targets.launchers.isEmpty() ? 1000 : 60000)) {
             targets = new SystemHomes(ctx);
             cachedAt = now;
         }

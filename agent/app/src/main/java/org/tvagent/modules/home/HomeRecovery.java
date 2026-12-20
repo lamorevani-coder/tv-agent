@@ -13,13 +13,19 @@ final class HomeRecovery {
     private static final long DUPLICATE_DIALOG_MS = 450;
     private static final long WATCH_MS = 1300;
     private static final int MAX_CORRECTIONS = 3;
+    private static final int[] WAKE_CHECKS = {0, 180, 550, 1200, 2500, 5000, 9000};
+    private static final int[] BOOT_CHECKS = {0, 180, 550, 1200, 2500, 5000, 9000, 15000, 23000};
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable check = this::probe;
     private final HomeModule module;
     private boolean dreaming, homeUnderDream, stockUnderDream;
     private long lastRequest = -1, deadline, lastCorrection = -1, wokeAt = -1;
     private int generation, corrections, wakes, retries;
-    private boolean inspecting;
+    private int inspecting = -1;
+    private long lastStockEvent = -1, powerAt = -1;
+    private boolean waitingForUnlock;
+    private int wakeChecks, wakeLaunches;
+    private String lastWake = "none";
 
     HomeRecovery(HomeModule module) { this.module = module; }
 
@@ -27,6 +33,25 @@ final class HomeRecovery {
         dreaming = homeUnderDream = stockUnderDream = false;
         lastRequest = wokeAt = -1;
         cancel();
+    }
+
+    /** Power events are only requests to look. They never authorize a launch
+     * over an application. A cold process may precede the accessibility bind. */
+    void powerOn(String source) {
+        long t = now();
+        if (dreaming || !module.enabled()) return;
+        if (powerAt >= 0 && t < deadline) {
+            // Screen, panel and unlock overlap. An unlock can arrive after
+            // the final scheduled check was blocked by the keyguard.
+            if (waitingForUnlock) probe();
+            return;
+        }
+        cancel();
+        powerAt = wokeAt = t;
+        lastWake = source;
+        int[] checks = "startup".equals(source) ? BOOT_CHECKS : WAKE_CHECKS;
+        deadline = t + checks[checks.length - 1] + WATCH_MS;
+        for (int delay : checks) main.postDelayed(check, delay);
     }
 
     void dreamStarted() {
@@ -37,6 +62,11 @@ final class HomeRecovery {
     }
 
     void dreamStopped() {
+        // A trailing dream broadcast must not undo the screen-on check.
+        if (!dreaming && powerAt >= 0 && now() < deadline) {
+            wakes++;
+            return;
+        }
         // A dream over a movie, input or settings is not a request for Home.
         boolean explicit = lastRequest >= 0 && now() - lastRequest < WATCH_MS;
         boolean verifyNow = stockUnderDream || (homeUnderDream && !HomeActivity.visible());
@@ -80,7 +110,11 @@ final class HomeRecovery {
         return true;
     }
 
-    void otherWindow(boolean ownPackage) {
+    void otherWindow(boolean ownPackage, boolean transientWindow) {
+        if (powerAt >= 0 && (transientWindow || ownPackage)) {
+            generation++; // discard a read started underneath a newer window
+            return;
+        }
         if (!ownPackage || HomeActivity.focused()) cancel();
     }
 
@@ -90,30 +124,42 @@ final class HomeRecovery {
             return false;
         }
         if (!module.canShow()) return false;
-        // A factory-window event is evidence of a lost race, not a duplicate
-        // of a HOME key or homekey broadcast. Handle the first one immediately.
-        if (deadline == 0 || (now() >= deadline && corrections == 0)) watch();
+        // A burst of repeated events must never renew its own attempt budget.
+        // After a quiet gap, a fresh event must not inherit an exhausted one.
+        long t = now();
+        boolean fresh = lastStockEvent < 0 || t - lastStockEvent >= WATCH_MS;
+        if (deadline == 0 || (t >= deadline && (fresh || corrections == 0))) watch();
+        lastStockEvent = t;
+        if (powerAt >= 0) {
+            // Window events can be stale during boot. Check the real active
+            // root even if the package in this event looked like Google TV.
+            if (fresh) probe();
+            return false;
+        }
         if (HomeActivity.focused()) return false;
         return correct();
     }
 
     private boolean correct() {
         long t = now();
+        long gap = powerAt < 0 ? 100 : (corrections == 1 ? 450 : 1800);
         if (t >= deadline || corrections >= MAX_CORRECTIONS
-                || (lastCorrection >= 0 && t - lastCorrection < 100)) return false;
+                || (lastCorrection >= 0 && t - lastCorrection < gap)) return false;
         corrections++;
         lastCorrection = t;
         if (!module.showNow()) return false;
+        if (powerAt >= 0) wakeLaunches++;
         retries++;
         return true;
     }
 
     private void cancel() {
         generation++;
-        // Leave the in-flight IPC completion queued so it can clear inspecting.
+        // Late accessibility replies are invalidated with their generation.
         main.removeCallbacks(check);
         corrections = 0;
-        lastCorrection = -1;
+        waitingForUnlock = false;
+        powerAt = lastStockEvent = lastCorrection = -1;
         deadline = 0;
     }
 
@@ -129,17 +175,23 @@ final class HomeRecovery {
     }
 
     private void probe() {
-        if (HomeActivity.focused()) { cancel(); return; }
-        if (inspecting || now() >= deadline
-                || corrections >= MAX_CORRECTIONS || !module.canShow()) return;
+        if (HomeActivity.focused()) {
+            // During wake an old focus report can outlive the sleeping task.
+            if (powerAt < 0 || now() - powerAt >= 1200) cancel();
+            return;
+        }
+        if (inspecting == generation || now() >= deadline || corrections >= MAX_CORRECTIONS) return;
+        waitingForUnlock = !module.canShow();
+        if (waitingForUnlock) return;
         int ticket = generation;
-        inspecting = true;
+        inspecting = ticket;
+        if (powerAt >= 0) wakeChecks++;
         module.inspectWindow(pkg -> main.post(() -> {
-            inspecting = false;
+            if (inspecting == ticket) inspecting = -1;
             if (ticket != generation || now() >= deadline || HomeActivity.focused()
                     || !module.canShow()) return;
             if (module.isSystemHome(pkg)) correct();
-            else if (pkg != null) cancel();
+            else if (pkg != null && !(powerAt >= 0 && HomeModule.isTransientWindow(pkg))) cancel();
         }));
     }
 
@@ -147,6 +199,9 @@ final class HomeRecovery {
         out.put("dreaming", dreaming);
         out.put("diag_dream_stops", wakes);
         out.put("diag_home_corrections", retries);
+        out.put("diag_last_wake", lastWake);
+        out.put("diag_wake_checks", wakeChecks);
+        out.put("diag_wake_launches", wakeLaunches);
     }
 
     private static long now() { return SystemClock.elapsedRealtime(); }
