@@ -51,6 +51,10 @@ final class HomeLayout {
     }
 
     HomeLayout(String json, String localPins) {
+        this(json,localPins,null);
+    }
+
+    HomeLayout(String json, String localPins, String localQuick) {
         JSONObject data;
         try { data = new JSONObject(json); } catch (Exception e) { data = new JSONObject(); }
         String name = label(data.opt("title"), 42);
@@ -70,6 +74,18 @@ final class HomeLayout {
             if (item == null) continue;
             String id = pkg(item.opt("package"));
             if (!id.isEmpty()) shortcuts.putIfAbsent(id, label(item.opt("title"), 90));
+        }
+        if (localQuick != null) {
+            try {
+                JSONArray selected = new JSONArray(localQuick);
+                Map<String,String> next = new LinkedHashMap<>();
+                for (int i=0; i<Math.min(selected.length(),LIMIT); i++) {
+                    String id = pkg(selected.opt(i));
+                    if (!id.isEmpty()) next.put(id, shortcuts.getOrDefault(id, ""));
+                }
+                shortcuts.clear();
+                shortcuts.putAll(next);
+            } catch (Exception ignored) { }
         }
     }
 
@@ -99,14 +115,14 @@ final class HomeLayout {
     }
 
     List<Shelf> shelves(Map<String,Entry> apps, String query) {
-        return shelves(apps, query, null, java.util.Collections.emptyList());
+        return shelves(apps, query, null, java.util.Collections.emptyList(),false);
     }
 
     List<Shelf> shelves(Map<String,Entry> apps, String query, JSONArray labels,
-                        List<JSONObject> modules) {
+                        List<JSONObject> modules, boolean drawer) {
         List<Shelf> result = new ArrayList<>();
         String filter = normalized(query);
-        if (filter.isEmpty()) {
+        if (filter.isEmpty() && !drawer) {
             Shelf favorites = new Shelf("pins", labels == null ? "Избранное" : labels.optString(0), HomeGrid.COLS);
             for (String id : pins) if (apps.containsKey(id)) favorites.items.add(apps.get(id));
             if (!favorites.items.isEmpty()) result.add(favorites);
@@ -128,6 +144,7 @@ final class HomeLayout {
                 }
                 if (!row.items.isEmpty()) result.add(row);
             }
+            return result;
         }
         String all = labels == null ? "Все приложения" : labels.optString(2);
         Shelf grid = null;

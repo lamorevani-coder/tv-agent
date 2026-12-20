@@ -66,7 +66,7 @@ public class HomeModule implements TvModule {
     }
 
     @Override public String id() { return "home"; }
-    @Override public String version() { return "0.3.0"; }
+    @Override public String version() { return "0.3.1"; }
 
     @Override public void onAccessibilityConnected() {
         if (enabled()) recovery.powerOn("accessibility_connected");

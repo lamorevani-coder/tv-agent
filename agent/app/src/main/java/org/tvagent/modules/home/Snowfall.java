@@ -20,6 +20,8 @@ final class Snowfall extends View {
     private final Paint halo = new Paint(Paint.ANTI_ALIAS_FLAG);
     private boolean running, resumed, shown, focused;
     private int mode = STILL;
+    private boolean lake;
+    private float gust, velocity;
     private long previousMs, elapsedMs;
 
     static final class Flake {
@@ -60,6 +62,16 @@ final class Snowfall extends View {
         mode = value;
         update();
         invalidate();
+    }
+
+    void setLake(boolean value) {
+        lake = value;
+        invalidate();
+    }
+
+    // A horizontal key press sends a short wind impulse through the near layer.
+    void gust(int direction) {
+        if (running) velocity = Math.max(-118f, Math.min(118f, velocity + direction*72));
     }
 
     void setResumed(boolean value) {
@@ -113,7 +125,10 @@ final class Snowfall extends View {
             if (!running) return;
             if (!ValueAnimator.areAnimatorsEnabled()) { update(); return; }
             long now = SystemClock.uptimeMillis();
-            elapsedMs += Math.max(0, Math.min(100, now - previousMs));
+            long dt = Math.max(0, Math.min(100, now - previousMs));
+            elapsedMs += dt;
+            velocity *= (float)Math.exp(-dt/360f);
+            gust = Math.max(-48f,Math.min(48f,(gust + velocity*dt/1000f)*(float)Math.exp(-dt/1140f)));
             previousMs = now;
             invalidate();
             postDelayed(this, FRAME_MS);
@@ -132,13 +147,13 @@ final class Snowfall extends View {
         // Anchor at the star on winter_lake. The backdrop uses the same coordinate system.
         float pulse = (float)(.5 + .5*Math.sin(seconds*1.83));
         halo.setAlpha((int)(52 + 80*pulse));
-        canvas.drawCircle(744,48,31,halo);
+        if (lake) canvas.drawCircle(744,48,31,halo);
         float wind = (float)(10*Math.sin(.28f*seconds)+4*Math.sin(.69f*seconds));
         int count = mode == LIGHT ? 136 : flakes.length;
         paint.setColor(0xfff3fbff);
         for (int i=0; i<count; i++) {
             Flake f = flakes[i];
-            float x = f.left(seconds,wind);
+            float x = f.left(seconds,wind + gust*f.size*.65f);
             float y = f.top(seconds);
             if (x < -5 || x > 965 || y < -5 || y > 545) continue;
             if (f.size > 1.2f) {

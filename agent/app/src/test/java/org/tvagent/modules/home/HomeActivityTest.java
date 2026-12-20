@@ -85,18 +85,22 @@ public class HomeActivityTest {
             for (int i=0; i<7; i++) press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
             assertEquals("0:4",root.findFocus().getTag());
             for (int i=0; i<5; i++) press(a,KeyEvent.KEYCODE_DPAD_DOWN);
-            assertEquals("4:2",root.findFocus().getTag());
+            assertEquals("0:4",root.findFocus().getTag());
             press(a,KeyEvent.KEYCODE_DPAD_UP);
-            assertEquals("3:4",root.findFocus().getTag());
-            a.onBackPressed();
+            press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            assertEquals("Приложения",((TextView)root.findFocus()).getText().toString());
+            root.findFocus().performClick();
             assertEquals("0:0",root.findFocus().getTag());
+            for (int i=0;i<4;i++) press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            for (int i=0;i<5;i++) press(a,KeyEvent.KEYCODE_DPAD_DOWN);
+            assertEquals("3:2",root.findFocus().getTag());
             press(a,KeyEvent.KEYCODE_DPAD_UP);
-            assertTrue(root.findFocus() instanceof TextView);
-            press(a,KeyEvent.KEYCODE_DPAD_DOWN);
-            press(a,KeyEvent.KEYCODE_DPAD_DOWN);
-            assertEquals("1:0",root.findFocus().getTag());
+            assertEquals("2:4",root.findFocus().getTag());
             controller.pause().resume();
-            assertEquals("1:0",ready(a).findFocus().getTag());
+            assertEquals("2:4",ready(a).findFocus().getTag());
+            a.onBackPressed();
+            assertEquals("0:4",root.findFocus().getTag());
             root.findFocus().performLongClick();
             assertTrue(org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog().isShowing());
         }
@@ -155,13 +159,13 @@ public class HomeActivityTest {
             android.app.AlertDialog menu = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
             menu.getListView().performItemClick(null,0,0);
             Shadows.shadowOf(Looper.getMainLooper()).idle();
-            assertEquals("App 100",root.findFocus().getContentDescription());
-            assertEquals("1:0",root.findFocus().getTag());
+            assertEquals("0:0",root.findFocus().getTag());
+            assertTrue(root.findFocus().getContentDescription().toString().startsWith("App 101"));
             var p = a.getSharedPreferences(HomeModule.PREFS,0);
             assertFalse(p.getString("local_pins","").contains("demo.app0"));
             p.edit().putString(HomeModule.KEY_LAYOUT, "{continue:[{package:'demo.app1'}]}").commit();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
-            assertEquals("2:0",root.findFocus().getTag());
+            assertEquals("0:0",root.findFocus().getTag());
             assertTrue(HomeActivity.visible());
             p.edit().putBoolean(HomeModule.KEY_ENABLED,false).commit();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
@@ -223,9 +227,10 @@ public class HomeActivityTest {
             HomeActivity a = controller.get();
             View root = ready(a);
             press(a,KeyEvent.KEYCODE_DPAD_UP);
-            for (int i=0;i<3;i++) press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            for (int i=0;i<4;i++) press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
             assertEquals("Обои",((TextView)root.findFocus()).getText().toString());
             root.findFocus().performClick();
+            option(2);
             var dialog = org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
             dialog.getListView().performItemClick(null, Snowfall.DUSK, 3);
             Shadows.shadowOf(Looper.getMainLooper()).idle();
@@ -256,6 +261,104 @@ public class HomeActivityTest {
             assertNotNull(start);
             assertEquals("demo.app3",start.getComponent().getPackageName());
             assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+        }
+    }
+
+    private static void option(int i) {
+        android.app.AlertDialog menu=org.robolectric.shadows.ShadowAlertDialog.getLatestAlertDialog();
+        assertTrue(menu.isShowing());
+        menu.getListView().performItemClick(null,i,i);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+
+    private static void drawer(HomeActivity a, View root) {
+        press(a,KeyEvent.KEYCODE_DPAD_UP);
+        press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+        press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+        assertEquals("Приложения",((TextView)root.findFocus()).getText().toString());
+        root.findFocus().performClick();
+    }
+
+    @Test public void holdingOkNeverLaunchesAndMovesBetweenRows() throws Exception {
+        Context ctx=RuntimeEnvironment.getApplication();
+        seed(ctx);
+        try (var controller=Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a=controller.get();
+            View root=ready(a);
+            a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,KeyEvent.KEYCODE_DPAD_CENTER));
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(600,TimeUnit.MILLISECONDS);
+            a.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP,KeyEvent.KEYCODE_DPAD_CENTER));
+            option(1);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            assertEquals("1:0",root.findFocus().getTag());
+            assertEquals("App 100",root.findFocus().getContentDescription());
+            var p=ctx.getSharedPreferences(HomeModule.PREFS,0);
+            assertEquals("[\"demo.app0\"]",p.getString(HomeOrder.QUICK,""));
+            assertFalse(p.getString(HomeOrder.PINS,"").contains("demo.app0"));
+            press(a,KeyEvent.KEYCODE_MENU);
+            option(0);
+            assertEquals("0:4",root.findFocus().getTag());
+            assertEquals("[]",p.getString(HomeOrder.QUICK,""));
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            press(a,KeyEvent.KEYCODE_DPAD_CENTER);
+            assertEquals("demo.app0",Shadows.shadowOf(a).getNextStartedActivity().getComponent().getPackageName());
+        }
+    }
+
+    @Test public void dragCancelAndCommitInFavoritesAndCatalog() throws Exception {
+        Context ctx=RuntimeEnvironment.getApplication();
+        seed(ctx);
+        var p=ctx.getSharedPreferences(HomeModule.PREFS,0);
+        try (var controller=Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a=controller.get();
+            View root=ready(a);
+            for (int end : new int[]{KeyEvent.KEYCODE_BACK,KeyEvent.KEYCODE_DPAD_CENTER}) {
+                press(a,KeyEvent.KEYCODE_MENU);
+                option(2);
+                press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+                assertEquals("0:1",root.findFocus().getTag());
+                press(a,end);
+                if (end==KeyEvent.KEYCODE_BACK) {
+                    assertFalse(p.contains(HomeOrder.PINS));
+                    assertEquals("0:0",root.findFocus().getTag());
+                }
+            }
+            assertEquals("demo.app0",new org.json.JSONArray(p.getString(HomeOrder.PINS,"")).getString(1));
+            drawer(a,root);
+            press(a,KeyEvent.KEYCODE_MENU);
+            option(2);
+            press(a,KeyEvent.KEYCODE_DPAD_DOWN);
+            press(a,KeyEvent.KEYCODE_DPAD_RIGHT);
+            press(a,KeyEvent.KEYCODE_DPAD_CENTER);
+            assertEquals("1:1",root.findFocus().getTag());
+            assertEquals("demo.app0",new org.json.JSONArray(p.getString(HomeOrder.APPS,"")).getString(6));
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            a.onBackPressed();
+            assertEquals("0:1",root.findFocus().getTag());
+        }
+    }
+
+    @Test public void emptyHomeStillOffersAnAppPicker() throws Exception {
+        Context ctx=RuntimeEnvironment.getApplication();
+        seed(ctx);
+        ctx.getSharedPreferences(HomeModule.PREFS,0).edit().putString("local_pins","[]").commit();
+        try (var controller=Robolectric.buildActivity(HomeActivity.class).setup()) {
+            HomeActivity a=controller.get();
+            Shadows.shadowOf(Looper.getMainLooper()).idleFor(600,TimeUnit.MILLISECONDS);
+            View root=a.findViewById(android.R.id.content);
+            for (int n=0;n<100;n++) {
+                if (root.findFocus() instanceof TextView &&
+                        "Приложения".equals(((TextView)root.findFocus()).getText().toString())) break;
+                Thread.sleep(10);
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+            }
+            assertEquals("Приложения",((TextView)root.findFocus()).getText().toString());
+            root.findFocus().performClick();
+            ready(a);
+            press(a,KeyEvent.KEYCODE_MENU);
+            option(0);
+            a.onBackPressed();
+            assertEquals("0:0",root.findFocus().getTag());
         }
     }
 }
