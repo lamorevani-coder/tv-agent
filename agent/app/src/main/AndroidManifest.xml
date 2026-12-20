@@ -45,6 +45,8 @@
 
     <application
         android:label="TV Agent"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:banner="@drawable/tv_banner"
         android:allowBackup="false"
         android:usesCleartextTraffic="true">

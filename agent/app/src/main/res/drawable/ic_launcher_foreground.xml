@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TV Agent mark: the agent's orbit — an amber ring (the cord) with a
+     satellite dot and a play triangle, flat vector form of the brand
+     artwork in icon/icon_master.png. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M27.5,54.0 C27.5,39.364454130300004 39.364454130300004,27.5 54.0,27.5 C68.6355458697,27.5 80.5,39.364454130300004 80.5,54.0 C80.5,68.6355458697 68.6355458697,80.5 54.0,80.5 C39.364454130300004,80.5 27.5,68.6355458697 27.5,54.0 Z" android:strokeColor="#F5A623" android:strokeWidth="9.5"
+        android:strokeLineCap="round" />
+    <path android:pathData="M66.4338716566933,33.69982225734708 C66.4338716566933,31.15931240826708 68.4933618076133,29.09982225734708 71.0338716566933,29.09982225734708 C73.57438150577329,29.09982225734708 75.63387165669329,31.15931240826708 75.63387165669329,33.69982225734708 C75.63387165669329,36.24033210642708 73.57438150577329,38.29982225734708 71.0338716566933,38.29982225734708 C68.4933618076133,38.29982225734708 66.4338716566933,36.24033210642708 66.4338716566933,33.69982225734708 Z" android:fillColor="#FFF0D6" />
+    <path android:pathData="M47.70,43.25 L47.70,64.75 L65.20,54.00 Z" android:fillColor="#FFF6E8" />
+</vector>
