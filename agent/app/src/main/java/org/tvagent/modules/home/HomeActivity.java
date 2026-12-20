@@ -7,8 +7,6 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import org.tvagent.R;
 import org.tvagent.modules.ModuleActivity;
 import org.tvagent.modules.ModuleCatalog;
@@ -46,7 +44,7 @@ import java.util.Map;
 
 /** Two visible shelves. Server data specifies shortcuts, the owner controls favorites. */
 public class HomeActivity extends Activity implements SharedPreferences.OnSharedPreferenceChangeListener {
-    private static final String PINS = "local_pins", FOCUS = "ui_last_focus_pkg", SECTION = "ui_section";
+    private static final String PINS = HomeOrder.PINS, FOCUS = "ui_last_focus_pkg", SECTION = "ui_section";
     private static final int WHITE = Color.WHITE, SOFT = 0xffcbd6ee, SKY = 0xff97e8ff;
     private static final int LEFT = 48, SPAN = 864, GAP = 16;
     private static final int MATCH = -1;
@@ -59,22 +57,31 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     private HomeGrid grid = new HomeGrid();
     private final List<TextView> tools = new ArrayList<>();
     private final List<View> cells = new ArrayList<>();
-    private static final String SCENE = "wallpaper";
+    private WinterGallery gallery;
     private FrameLayout root, stage, shelves;
     private Snowfall snow;
     private ImageView landscape;
     private Horizon dusk;
-    private Bitmap lake;
-    private boolean decoding, ambient;
+    private boolean ambient;
     private int wakeKey = KeyEvent.KEYCODE_UNKNOWN;
-    private int mode;
     private TextView brand, title, subtitle, guide;
     private String filter = "", wanted, section, beforeSearch, beforeSection;
+    private static final int APPS = 2;
+    private boolean drawer;
+    private String homePkg, homeSection, lastApp = "";
+    private HomeOrder moving;
+    private int heldKey;
+    private String heldPackage;
+    private final Runnable hold = () -> {
+        String id = heldPackage;
+        heldPackage = null;
+        if (id != null && this.active && !this.onTools && id.equals(wanted)) menu(id);
+    };
     private int scan, tool;
     private volatile int rendering;
     private boolean active, onTools, loaded, updating;
     private float sx, sy, unit;
-    private AlertDialog popup;
+    AlertDialog popup;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -84,13 +91,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         wanted = prefs.getString(FOCUS, "");
         section = prefs.getString(SECTION, "");
         getWindow().setBackgroundDrawableResource(android.R.color.black);
-        mode = prefs.getInt(SCENE, Snowfall.LIGHT);
-        if (mode < Snowfall.LIGHT || mode > Snowfall.DUSK) mode = Snowfall.LIGHT;
         root = frame();
         root.setBackgroundColor(0xff08152b);
         dusk = new Horizon(this);
         landscape = new ImageView(this);
-        landscape.setScaleType(ImageView.ScaleType.FIT_XY);
+        landscape.setScaleType(ImageView.ScaleType.CENTER_CROP);
         landscape.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         snow = new Snowfall(this);
         stage = frame();
@@ -98,7 +103,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         root.addView(landscape,MATCH,MATCH);
         root.addView(snow,MATCH,MATCH);
         root.addView(stage,MATCH,MATCH);
-        applyScene();
+        gallery = new WinterGallery(this,prefs,landscape,dusk,snow,root);
         // Lay out a usable first frame immediately. Adjust for actual insets on resize.
         android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
         resize(metrics.widthPixels, metrics.heightPixels);
@@ -126,7 +131,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (source == null) return;
         if (!enabled()) { exitToSystem(); return; }
         active = true;
-        snow.setResumed(true);
+        gallery.resume(true);
         foreground = new WeakReference<>(this);
         prefs.registerOnSharedPreferenceChangeListener(this);
         if (sx > 0 && loaded) refresh();
@@ -158,17 +163,20 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override protected void onPause() {
         active = false;
-        if (snow != null) snow.setResumed(false);
+        cancelHold();
+        moving = null;
+        if (gallery != null) gallery.resume(false);
         if (ambient) setAmbient(false);
         wakeKey = KeyEvent.KEYCODE_UNKNOWN;
         if (foreground.get() == this) foreground.clear();
         prefs.unregisterOnSharedPreferenceChangeListener(this);
-        if (wanted != null && filter.isEmpty() && loaded)
+        if (wanted != null && filter.isEmpty() && !drawer && loaded)
             prefs.edit().putString(FOCUS, wanted).putString(SECTION, section).apply();
         super.onPause();
     }
 
     @Override protected void onDestroy() {
+        if (gallery != null) gallery.destroy();
         if (popup != null) popup.dismiss();
         rendering++;
         if (source != null) source.worker.shutdownNow();
@@ -178,7 +186,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     @Override public void onSharedPreferenceChanged(SharedPreferences p, String key) {
         if (!active) return;
         if (!enabled()) { exitToSystem(); return; }
-        if (HomeModule.KEY_LAYOUT.equals(key) && sx > 0) refresh();
+        if (HomeModule.KEY_LAYOUT.equals(key) && sx > 0) { moving = null; refresh(); }
     }
 
     private int px(float n) { return Math.round(n * unit); }
@@ -231,7 +239,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         // Darken only behind controls. The snow and artwork remain independent.
         View veil = new View(this);
         veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0x40020d20,0x08081021,0x32031329,0x6a061228,0x9804091c}));
+                new int[]{0x74020d20,0x16081021,0x32031329,0x6a061228,0x9804091c}));
         stage.addView(veil,MATCH,MATCH);
         View shade = new View(this);
         shade.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
@@ -245,10 +253,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         }
         brand = text("",19,WHITE,true);
         put(stage,brand,81,20,196,40);
-        addTool("Поиск", 294, 83, this::search);
-        addTool("Настройки", 385, 115, () -> open(new Intent(Settings.ACTION_SETTINGS)));
-        addTool("Система", 508, 99, this::systemMenu);
-        addTool("Обои", 615, 79, this::wallpapers);
+        addTool("Поиск", 278, 78, this::search);
+        addTool("Настройки", 364, 111, () -> open(new Intent(Settings.ACTION_SETTINGS)));
+        addTool("Приложения", 483, 127, this::toggleDrawer);
+        addTool("Система", 618, 95, this::systemMenu);
+        addTool("Обои", 721, 72, this::wallpapers);
         TextClock clock = new TextClock(this);
         style(clock,23,WHITE,true);
         clock.setShadowLayer(px(4),0,px(1),0xff000513);
@@ -301,12 +310,45 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         put(stage,v,x,22,w,36);
     }
 
+    private void toggleDrawer() {
+        if (!filter.isEmpty()) clearSearch();
+        if (drawer) {
+            lastApp = wanted;
+            wanted = homePkg;
+            section = homeSection;
+        } else {
+            homePkg = wanted;
+            homeSection = section;
+            wanted = lastApp;
+            section = "apps";
+        }
+        drawer = !drawer;
+        tool = APPS;
+        onTools = false;
+        refresh();
+    }
+
+    private String order(String id) {
+        return moving != null && moving.section.equals(id)
+                ? new JSONArray(moving.draft).toString() : prefs.getString(HomeOrder.key(id),null);
+    }
+
     private void refresh() {
-        layout = new HomeLayout(prefs.getString(HomeModule.KEY_LAYOUT,"{}"), prefs.getString(PINS,null));
+        layout = new HomeLayout(prefs.getString(HomeModule.KEY_LAYOUT,"{}"), order("pins"),order("continue"));
         brand.setText(layout.title);
         tools.get(0).setText(filter.isEmpty() ? "Поиск" : "Сброс");
-        rows = layout.shelves(apps, filter, ModuleCatalog.homeLabels(this),
-                ModuleCatalog.selectedShelves(this));
+        tools.get(APPS).setText(drawer ? "На главную" : "Приложения");
+        Map<String,Entry> ordered = new LinkedHashMap<>();
+        for (String id : HomeOrder.sorted(apps.keySet(),order("apps"))) ordered.put(id,apps.get(id));
+        rows = layout.shelves(ordered, filter, ModuleCatalog.homeLabels(this),
+                ModuleCatalog.selectedShelves(this),drawer);
+        for (Shelf shelf : rows) if (shelf.id.startsWith("shelf.")) {
+            Map<String,Entry> members = new LinkedHashMap<>();
+            for (Entry e : shelf.items) members.put(e.pkg,e);
+            shelf.items.clear();
+            for (String id : HomeOrder.sorted(members.keySet(),order(shelf.id))) shelf.items.add(members.get(id));
+        }
+        if (loaded && rows.isEmpty() && !onTools) tool = filter.isEmpty() ? APPS : 0;
         grid = new HomeGrid();
         int row = 0, col = 0;
         for (int i=0; i<rows.size(); i++) {
@@ -331,11 +373,11 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         if (rows.isEmpty()) {
             if (loaded) {
                 onTools = true;
-                tool = 0;
             }
             put(shelves,text(!loaded ? "Загрузка приложений…" :
-                    (filter.isEmpty() ? "Нет доступных приложений" : "Ничего не найдено. Назад — сбросить поиск"),
-                    20,SOFT,false),LEFT,245,SPAN,42);
+                    (!filter.isEmpty() ? "Ничего не найдено. Назад — сбросить поиск" :
+                     drawer ? "Нет доступных приложений" : "Откройте «Приложения» и удерживайте OK, чтобы добавить карточку"),
+                    18,SOFT,false),LEFT,245,SPAN,42);
         }
         for (int r=grid.first; r<Math.min(rows.size(),grid.first+HomeGrid.VISIBLE_ROWS); r++) {
             Shelf shelf = rows.get(r);
@@ -391,30 +433,32 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     private void updateHero() {
         if (title == null || layout == null) return;
-        if (!loaded || rows.isEmpty()) {
-            title.setText(filter.isEmpty() ? "Главная" : "Поиск");
-            subtitle.setText(filter);
-            guide.setText("OK   Выбрать");
+        if (onTools || rows.isEmpty()) {
+            title.setText(tools.get(tool).getText());
+            subtitle.setText(tool==0 ? (filter.isEmpty() ? "Найти приложение на телевизоре" : "Закрыть поиск")
+                    : tool==1 ? "Открыть настройки телевизора"
+                    : tool==APPS ? (drawer ? "Вернуться к избранному" : "Все приложения телевизора")
+                    : tool==3 ? "Управление главным экраном и модулями" : "Пейзажи, снег и автоматическая смена");
+            guide.setText("OK   Выбрать          ↓   К карточкам          ↑   Пейзаж на весь экран");
             return;
         }
         Shelf line = rows.get(grid.row);
         Entry e = line.items.get(grid.col);
         String name = apps.get(e.pkg).name;
-        if (onTools) {
-            title.setText(tools.get(tool).getText());
-            subtitle.setText(tool==0 ? (filter.isEmpty() ? "Найти приложение на телевизоре" : "Показать все приложения")
-                    : tool==1 ? "Открыть настройки телевизора" :
-                    tool==2 ? "Управление главным экраном и избранным" : "Выбрать пейзаж и интенсивность снега");
-            guide.setText("OK   Выбрать          ↓   К приложениям          ↑   Пейзаж на весь экран");
+        if (moving != null) {
+            title.setText(e.name);
+            subtitle.setText("Перемещение   ·   "+(moving.position()+1)+" из "+moving.draft.size());
+            guide.setText("Стрелки   Переместить          OK   Сохранить          Назад   Отменить");
         } else {
             wanted = e.pkg;
             section = line.id;
             title.setText(e.name);
             subtitle.setText(!name.equals(e.name) ? "Открыть в приложении «"+name+"»" :
                     !layout.hint.isEmpty() ? layout.hint :
-                    layout.pins.contains(e.pkg) ? "В избранном" : "Удерживайте OK, чтобы добавить в избранное");
+                    layout.pins.contains(e.pkg) ? "В избранном" :
+                    layout.shortcuts.containsKey(e.pkg) ? "В быстром доступе" : "Удерживайте OK, чтобы открыть меню");
             guide.setText("OK   Открыть        Удерживать OK   Меню        Назад   "+
-                    (!filter.isEmpty() ? "Сбросить поиск" : grid.row > 0 || grid.col > 0 ? "К началу" : "К панели")+
+                    (!filter.isEmpty() ? "Сбросить поиск" : drawer ? "На главную" : grid.row > 0 || grid.col > 0 ? "К началу" : "К панели")+
                     "        0   Пейзаж");
         }
     }
@@ -426,8 +470,18 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         card.setFocusable(true);
         card.setFocusableInTouchMode(true);
         card.setContentDescription(e.name + (layout.pins.contains(e.pkg) ? ", в избранном" : ""));
-        card.setOnClickListener(v -> launch(e.pkg));
-        card.setOnLongClickListener(v -> { menu(e.pkg); return true; });
+        card.setOnClickListener(v -> {
+            if (moving != null) finishMove(true); else launch(e.pkg);
+        });
+        card.setOnLongClickListener(v -> {
+            if (moving == null) {
+                grid.select(r,col);
+                onTools = false;
+                updateHero();
+                menu(e.pkg);
+            }
+            return true;
+        });
         TextView caption = text(e.name,15,WHITE,true);
         caption.setGravity(Gravity.CENTER);
         caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
@@ -493,7 +547,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         GradientDrawable panel = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                 new int[]{glass, focus ? 0x82203d59 : 0x590e1c33, focus ? 0xdb10243c : 0xcc07142b});
         panel.setCornerRadius(px(15));
-        panel.setStroke(Math.max(1,px(focus ? 2.4f : .8f)),focus ? 0xffffefc7 : 0x5ca6c8ed);
+        panel.setStroke(Math.max(1,px(focus ? 2.4f : .8f)),focus ? (moving == null ? 0xffffefc7 : 0xff72f1ed) : 0x5ca6c8ed);
         card.setBackground(panel);
     }
 
@@ -530,6 +584,17 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
                 .put("column", a.onTools ? a.tool : a.grid.col);
     }
 
+    private void cancelHold() {
+        if (stage != null) stage.removeCallbacks(hold);
+        heldKey = 0;
+        heldPackage = null;
+    }
+
+    static boolean okKey(int key) {
+        return key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER ||
+                key == KeyEvent.KEYCODE_NUMPAD_ENTER || key == KeyEvent.KEYCODE_BUTTON_A;
+    }
+
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
         int key = e.getKeyCode();
         if (stage == null || tools.isEmpty()) return super.dispatchKeyEvent(e);
@@ -539,20 +604,60 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             wakeKey = KeyEvent.KEYCODE_UNKNOWN;
         }
         if (ambient && (KeyEvent.isGamepadButton(key) || key == KeyEvent.KEYCODE_BACK ||
-                key == KeyEvent.KEYCODE_MENU || key == KeyEvent.KEYCODE_ENTER ||
+                key == KeyEvent.KEYCODE_MENU || okKey(key) ||
                 (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_CENTER) ||
                 (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9))) {
+            if (gallery.browsing()) {
+                gallery.key(e);
+                if (!gallery.browsing()) wakeKey = key;
+                return true;
+            }
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
                 wakeKey = key;
                 setAmbient(false);
             }
             return true;
         }
+        if (moving != null) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN) {
+                if (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT) navigate(key);
+                else if (e.getRepeatCount() == 0) {
+                    if (okKey(key)) { finishMove(true); wakeKey = key; }
+                    else if (key == KeyEvent.KEYCODE_BACK) { finishMove(false); wakeKey = key; }
+                }
+            }
+            if (okKey(key) || key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_MENU ||
+                    (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_RIGHT) ||
+                    (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9)) return true;
+            return super.dispatchKeyEvent(e);
+        }
+        // Some TV remotes never send FLAG_LONG_PRESS. Arm once and launch only on release.
+        if (okKey(key) && (key == heldKey || (loaded && !onTools && !rows.isEmpty()))) {
+            if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount()==0) {
+                cancelHold();
+                heldKey = key;
+                heldPackage = rows.get(grid.row).items.get(grid.col).pkg;
+                stage.postDelayed(hold, 520);
+            } else if (e.getAction() == KeyEvent.ACTION_UP && key == heldKey) {
+                String id = heldPackage;
+                cancelHold();
+                if (id != null && id.equals(wanted) && !e.isCanceled() && active) launch(id);
+            }
+            return true;
+        }
+        if (e.getAction()==KeyEvent.ACTION_DOWN && heldKey!=0) cancelHold();
         if (key >= KeyEvent.KEYCODE_0 && key <= KeyEvent.KEYCODE_9) {
             if (e.getAction() == KeyEvent.ACTION_DOWN && e.getRepeatCount() == 0) {
                 int number = key-KeyEvent.KEYCODE_0;
                 if (number == 0) setAmbient(true);
-                else if (loaded && filter.isEmpty() && !rows.isEmpty() && "pins".equals(rows.get(0).id)
+                else if (drawer && filter.isEmpty()) {
+                    int slot = 0;
+                    for (String id : layout.pins) if (apps.containsKey(id) && ++slot == number) {
+                        launch(id);
+                        return true;
+                    }
+                    message("Эта кнопка не назначена");
+                } else if (loaded && filter.isEmpty() && !rows.isEmpty() && "pins".equals(rows.get(0).id)
                         && number <= rows.get(0).items.size()) {
                     onTools = false;
                     grid.select(0,number-1);
@@ -576,6 +681,14 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void navigate(int key) {
+        if (key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT)
+            snow.gust(key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+        if (moving != null) {
+            int dx = key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : key == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
+            int dy = key == KeyEvent.KEYCODE_DPAD_UP ? -1 : key == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
+            if (moving.shift(dx,dy)) refresh();
+            return;
+        }
         if (onTools || rows.isEmpty()) {
             if (key == KeyEvent.KEYCODE_DPAD_UP) { setAmbient(true); return; }
             if (key == KeyEvent.KEYCODE_DPAD_DOWN && !rows.isEmpty()) onTools = false;
@@ -587,7 +700,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         int first = grid.first, row = grid.row, offset = grid.start(row);
         switch (key) {
             case KeyEvent.KEYCODE_DPAD_UP:
-                if (!grid.vertical(-1)) { onTools = true; tool = 0; }
+                if (!grid.vertical(-1)) { onTools = true; tool = drawer && filter.isEmpty() ? APPS : 0; }
                 break;
             case KeyEvent.KEYCODE_DPAD_DOWN: grid.vertical(1); break;
             case KeyEvent.KEYCODE_DPAD_LEFT: grid.horizontal(-1); break;
@@ -601,10 +714,12 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     @Override public void onBackPressed() {
         if (ambient) { setAmbient(false); return; }
         if (stage == null || tools.isEmpty()) { super.onBackPressed(); return; }
+        if (moving != null) { finishMove(false); return; }
         if (!filter.isEmpty()) { clearSearch(); return; }
+        if (drawer) { toggleDrawer(); return; }
         if (onTools && !rows.isEmpty()) { onTools = false; focus(); return; }
         if (rows.isEmpty() || (grid.row==0 && grid.col==0)) {
-            tool = 0;
+            tool = rows.isEmpty() ? APPS : 0;
             onTools = true;
             focus();
         } else {
@@ -649,58 +764,104 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         input.requestFocus();
     }
 
-    private AlertDialog.Builder dialog() {
+    AlertDialog.Builder dialog() {
         return new AlertDialog.Builder(this,android.R.style.Theme_Material_Dialog_Alert);
     }
 
     private void menu(String id) {
         Entry item = apps.get(id);
-        if (item == null) return;
-        boolean pinned = layout.pins.contains(id);
-        String[] options = pinned ? new String[]{"Убрать из избранного","Поставить первым","О приложении"} :
-                new String[]{"В избранное","О приложении"};
-        popup = dialog().setTitle(item.name).setItems(options,(dialog,index) -> {
-            if (index == options.length-1) {
+        if (item == null || rows.isEmpty() || moving != null) return;
+        String from = rows.get(grid.row).id;
+        boolean pinned = layout.pins.contains(id), quick = layout.shortcuts.containsKey(id);
+        List<String> options = new ArrayList<>();
+        options.add(pinned ? "Убрать из избранного" :
+                from.equals("continue") ? "Переместить в избранное" : "В избранное");
+        options.add(quick ? "Убрать из быстрого доступа" :
+                from.equals("pins") ? "Переместить в быстрый доступ" : "В быстрый доступ");
+        options.add("Переместить");
+        if (pinned) options.add("Поставить первым");
+        options.add("О приложении");
+        popup = dialog().setTitle(item.name).setItems(options.toArray(new String[0]),(dialog,index) -> {
+            if (!active || !apps.containsKey(id)) return;
+            if (index == options.size()-1) {
                 open(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.fromParts("package",id,null)));
-                return;
+            } else if (index == 2) {
+                beginMove(id,from);
+            } else {
+                changeMembership(id,from,index == 1,index == 3);
             }
-            List<String> next = new ArrayList<>();
-            for (String p : layout.pins) if (apps.containsKey(p) && !p.equals(id)) next.add(p);
-            if (!pinned || index==1) {
-                if (next.size() >= HomeLayout.LIMIT) { message("В избранном уже 32 приложения"); return; }
-                if (pinned) next.add(0,id); else next.add(id);
-            } else if ("pins".equals(section)) {
-                section = "apps";
-            }
-            prefs.edit().putString(PINS,new JSONArray(next).toString()).apply();
+        }).create();
+        popup.setOnKeyListener((box,key,event) -> okKey(key) && event.getRepeatCount()>0);
+        popup.show();
+    }
+
+    private List<String> members(boolean quick) {
+        List<String> list = new ArrayList<>(quick ? layout.shortcuts.keySet() : layout.pins);
+        list.retainAll(apps.keySet());
+        return list;
+    }
+
+    private void changeMembership(String id, String from, boolean quick, boolean first) {
+        List<String> next = members(quick);
+        boolean removing = next.remove(id) && !first;
+        if (!removing) {
+            if (next.size() >= HomeLayout.LIMIT) { message("В этом ряду уже 32 приложения"); return; }
+            next.add(first ? 0 : next.size(),id);
+        }
+        String target = quick ? "continue" : "pins";
+        String other = quick ? "pins" : "continue";
+        SharedPreferences.Editor change = prefs.edit().putString(HomeOrder.key(target),new JSONArray(next).toString());
+        if (!removing && !first && from.equals(other)) {
+            List<String> old = members(!quick);
+            old.remove(id);
+            change.putString(HomeOrder.key(other), new JSONArray(old).toString());
+            section = target;
+        } else if (removing && from.equals(target)) {
+            wanted = next.isEmpty() ? "" : next.get(Math.min(grid.col,next.size()-1));
+        }
+        change.apply();
+        refresh();
+        message(first ? "Теперь в начале" : quick ?
+                (removing ? "Убрано из быстрого доступа" : "Добавлено в быстрый доступ") :
+                (removing ? "Убрано из избранного" : "Добавлено в избранное"));
+    }
+
+    private void beginMove(String id, String from) {
+        if (!filter.isEmpty()) {
+            clearSearch();
+            if (!drawer) toggleDrawer();
+            wanted = id;
+            section = "apps";
+            onTools = false;
             refresh();
-            message(!pinned ? "Добавлено в избранное" :
-                    index==1 ? "Теперь в начале" : "Убрано из избранного");
-        }).show();
+        }
+        List<String> order = new ArrayList<>();
+        for (Shelf shelf : rows) if (shelf.id.equals(from))
+            for (Entry entry : shelf.items) order.add(entry.pkg);
+        if (!order.contains(id) || order.size()<2) { message("В ряду только одно приложение"); return; }
+        section = from;
+        wanted = id;
+        moving = new HomeOrder(from,id,order);
+        onTools = false;
+        refresh();
     }
 
-    private void applyScene() {
-        boolean winter = mode != Snowfall.DUSK;
-        dusk.setVisibility(winter ? View.GONE : View.VISIBLE);
-        landscape.setVisibility(winter ? View.VISIBLE : View.GONE);
-        snow.setMode(mode);
-        if (!winter || decoding || lake != null) return;
-        decoding = true;
-        source.worker.execute(() -> {
-            Bitmap bitmap = BitmapFactory.decodeResource(getResources(), R.drawable.winter_lake);
-            runOnUiThread(() -> {
-                if (isDestroyed()) return;
-                decoding = false;
-                lake = bitmap;
-                if (lake == null) {
-                    mode = Snowfall.DUSK;
-                    applyScene();
-                } else landscape.setImageBitmap(lake);
-            });
-        });
+    private void finishMove(boolean save) {
+        if (moving == null) return;
+        if (save) moving.commit(prefs);
+        section = moving.section;
+        wanted = moving.pkg;
+        moving = null;
+        refresh();
+        if (save) message("Порядок сохранён");
     }
 
-    private void setAmbient(boolean value) {
+    @Override public void onWindowFocusChanged(boolean value) {
+        super.onWindowFocusChanged(value);
+        if (gallery!=null) gallery.onFocus(value);
+    }
+
+    void setAmbient(boolean value) {
         ambient = value;
         stage.animate().cancel();
         stage.setImportantForAccessibility(value ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
@@ -713,39 +874,44 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (gallery.browsing()) gallery.cancelPreview();
         if (ambient) setAmbient(false);
+        if (moving != null) finishMove(false);
+        if (!filter.isEmpty()) clearSearch();
+        if (drawer) toggleDrawer();
     }
 
     @Override public boolean dispatchTouchEvent(android.view.MotionEvent e) {
         if (ambient) {
-            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) setAmbient(false);
+            if (e.getActionMasked() == android.view.MotionEvent.ACTION_UP) {
+                if (gallery.browsing()) gallery.cancelPreview(); else setAmbient(false);
+            }
             return true;
         }
         return super.dispatchTouchEvent(e);
     }
 
-    private void wallpapers() {
-        String[] scenes = {"Зима · тихий снег", "Зима · снегопад", "Зима · без движения", "Сумерки"};
-        popup = dialog().setTitle("Обои").setSingleChoiceItems(scenes,mode,(d,which) -> {
-            mode = which;
-            prefs.edit().putInt(SCENE, which).apply();
-            applyScene();
-            d.dismiss();
-        }).setPositiveButton("Во весь экран",(d,which) -> setAmbient(true))
-                .setNegativeButton("Назад",null).show();
-    }
+    private void wallpapers() { gallery.menu(); }
 
     private void systemMenu() {
         popup = dialog().setTitle("EnterCord Home").setItems(new String[]{
-                "Выбор главного экрана","Вернуть избранное из раскладки","Выключить EnterCord Home",
+                "Выбор главного экрана","Вернуть исходный порядок приложений","Выключить EnterCord Home",
                 getString(R.string.a11y_settings),getString(R.string.modules_title)},
                 (d,index) -> {
                     if (index==0) open(new Intent(Settings.ACTION_HOME_SETTINGS));
                     if (index==3) open(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
                     if (index==4) startActivity(new Intent(this, ModuleActivity.class));
                     if (index==1) {
-                        prefs.edit().remove(PINS).apply();
-                        refresh();
+                        popup = dialog().setTitle("Сбросить порядок приложений?")
+                                .setMessage("Вернутся исходные избранное, быстрый доступ и порядок приложений.")
+                                .setNegativeButton("Отмена",null).setPositiveButton("Сбросить",(box,which) -> {
+                                    SharedPreferences.Editor edit = prefs.edit().remove(PINS)
+                                            .remove(HomeOrder.QUICK).remove(HomeOrder.APPS);
+                                    for (String key : prefs.getAll().keySet())
+                                        if (key.startsWith("order.shelf.")) edit.remove(key);
+                                    edit.apply();
+                                    refresh();
+                                }).show();
                     }
                     if (index==2) popup = dialog().setTitle("Выключить EnterCord Home?")
                             .setMessage("Откроется системный экран. Агент и его память сохранятся.")
@@ -788,5 +954,5 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         catch (RuntimeException unavailable) { message("Раздел недоступен на этом телевизоре"); }
     }
 
-    private void message(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
+    void message(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
 }

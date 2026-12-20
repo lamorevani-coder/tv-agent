@@ -515,6 +515,21 @@ class Relay:
         resp.content_type = "image/jpeg"
         return resp
 
+    async def winter_handler(self, request):
+        if not self._device_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        name = request.match_info["name"]
+        allowed = {"index.json"} | {f"snow_{n:02d}.webp" for n in range(1, 21)}
+        if name not in allowed:
+            raise web.HTTPNotFound()
+        path = os.path.join(BASE, "home_winter", name)
+        if not os.path.isfile(path):
+            raise web.HTTPNotFound()
+        response = web.FileResponse(path)
+        response.content_type = "application/json" if name.endswith(".json") else "image/webp"
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+
     async def update_manifest_handler(self, request):
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
@@ -645,6 +660,7 @@ def make_app():
     app.router.add_post("/admin/token", r.token_handler)
     app.router.add_get("/agent/update.json", r.update_manifest_handler)
     app.router.add_get("/agent/app.apk", r.update_apk_handler)
+    app.router.add_get("/agent/home/winter/{name}", r.winter_handler)
     app.router.add_post("/agent/shot", r.agent_shot_handler)
     app.router.add_post("/agent/pair/request", r.pair_request_handler)
     app.router.add_post("/agent/pair/poll", r.pair_poll_handler)

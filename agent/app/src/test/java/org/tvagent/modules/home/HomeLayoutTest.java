@@ -27,10 +27,10 @@ public class HomeLayoutTest {
         String data = "{pins:['stale','app.test1','app.test1'],continue:[{package:'missing'}]}";
         HomeLayout layout = new HomeLayout(data, null);
         List<HomeLayout.Shelf> shelves = layout.shelves(apps(),"");
-        assertEquals(13,shelves.size());
+        assertEquals(1,shelves.size());
         assertEquals(1,shelves.get(0).items.size());
-        assertEquals(3,shelves.get(12).items.size());
-        assertEquals(12,new HomeLayout(data,"[]").shelves(apps(),"").size());
+        assertEquals(3,layout.shelves(apps(),"",null,java.util.Collections.emptyList(),true).get(11).items.size());
+        assertEquals(0,new HomeLayout(data,"[]").shelves(apps(),"").size());
         assertEquals(1,layout.shelves(apps(),"  елКи ").size());
         assertEquals("app.test1",layout.shelves(apps(),"елки").get(0).items.get(0).pkg);
         assertTrue(layout.shelves(apps(),"xxxxxxxxxx").isEmpty());
@@ -41,13 +41,14 @@ public class HomeLayoutTest {
         HomeLayout layout = new HomeLayout("{}", "['app.test1']");
         JSONObject row = new JSONObject("{id:'shelf.sports',name:'Спорт',packages:['app.test2','missing','app.test2']}");
         List<HomeLayout.Shelf> shelves = layout.shelves(apps(), "",
-                new JSONArray("['Мои','Быстрый доступ','Список']"), java.util.Collections.singletonList(row));
+                new JSONArray("['Мои','Быстрый доступ','Список']"), java.util.Collections.singletonList(row),false);
         assertEquals("Мои", shelves.get(0).title);
         assertEquals("shelf.sports", shelves.get(1).id);
         assertEquals(1, shelves.get(1).items.size());
         assertEquals("app.test2", shelves.get(1).items.get(0).pkg);
-        assertEquals("Список", shelves.get(2).title);
-        assertEquals(1, layout.shelves(apps(), "елки", null, java.util.Collections.singletonList(row)).size());
+        assertEquals(2, shelves.size());
+        assertEquals("Список", layout.shelves(apps(),"",new JSONArray("['A','B','Список']"),java.util.Collections.singletonList(row),true).get(0).title);
+        assertEquals(1, layout.shelves(apps(), "елки", null, java.util.Collections.singletonList(row),false).size());
     }
 
     @Test public void invalidLayoutNeverReplacesValidOne() throws Exception {
