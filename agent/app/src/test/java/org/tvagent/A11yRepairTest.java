@@ -3,6 +3,9 @@ package org.tvagent;
 import static org.junit.Assert.*;
 
 import android.app.Activity;
+import android.app.UiModeManager;
+import android.content.res.Configuration;
+import org.robolectric.shadows.ShadowBuild;
 import android.app.AlertDialog;
 import android.app.Application;
 import android.app.NotificationManager;
@@ -205,6 +208,93 @@ public class A11yRepairTest {
             idle(10);
             assertNull(Shadows.shadowOf(a).getNextStartedActivity());
             assertFalse(A11yHealth.recoveryReport(app).getBoolean("repair_settings_opened"));
+        }
+    }
+
+    private void television(String device) {
+        ShadowBuild.setDevice(device);
+        Shadows.shadowOf(app.getSystemService(UiModeManager.class))
+                .setCurrentModeType(Configuration.UI_MODE_TYPE_TELEVISION);
+    }
+
+    @Test public void g05RepairUsesSystemPanelAndReturnsOnceAfterFocus() throws Exception {
+        television("G05");
+        enableHome();
+        try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = c.get();
+            c.windowFocusChanged(true);
+            idle(10);
+            ShadowAlertDialog.getLatestAlertDialog().getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            idle(5);
+            var target = Shadows.shadowOf(a).getNextStartedActivityForResult();
+            assertEquals(Settings.ACTION_SETTINGS,target.intent.getAction());
+            assertEquals(0,target.intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK);
+            assertEquals(target.intent,Shadows.shadowOf(a).getNextStartedActivity());
+            assertEquals("settings",A11yRepair.tripReport().getString("route"));
+            assertFalse(A11yRepair.tripReport().has("settings_event_at"));
+            c.windowFocusChanged(false);
+            c.pause();
+            A11yRepair.settingsEvent("com.google.android.apps.tv.launcherx");
+            assertFalse(A11yRepair.tripReport().has("settings_event_at"));
+            A11yRepair.settingsEvent("com.android.tv.settings");
+            assertTrue(A11yRepair.tripReport().has("settings_event_at"));
+            assertFalse(A11yHealth.serviceConnected());
+            a.onActivityResult(target.requestCode,Activity.RESULT_CANCELED,null);
+            assertTrue(A11yRepair.tripReport().has("returned_at"));
+            assertFalse(A11yRepair.settingsPending());
+            c.resume();
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            c.windowFocusChanged(true);
+            idle(10);
+            assertEquals(HomeActivity.class.getName(),
+                    Shadows.shadowOf(a).getNextStartedActivity().getComponent().getClassName());
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+            assertEquals(ENABLED,Settings.Secure.getString(app.getContentResolver(),
+                    Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES));
+        }
+    }
+
+    @Test public void g05OrdinaryTripWithNoWindowEventIsNotARepair() throws Exception {
+        television("G05");
+        enableHome();
+        arm(620_000);
+        try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a=c.get();
+            a.findViewById(R.id.a11yButton).performClick();
+            var target=Shadows.shadowOf(a).getNextStartedActivityForResult();
+            assertEquals(Settings.ACTION_SETTINGS,target.intent.getAction());
+            assertEquals(target.intent,Shadows.shadowOf(a).getNextStartedActivity());
+            a.onActivityResult(target.requestCode,Activity.RESULT_CANCELED,null);
+            A11yRepair.settingsEvent("com.android.tv.settings");
+            assertFalse(A11yRepair.tripReport().has("settings_event_at"));
+            assertFalse(A11yHealth.recoveryReport(app).getBoolean("repair_settings_opened"));
+            c.windowFocusChanged(true);
+            idle(10);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+        }
+    }
+
+    @Test public void otherTvKeepsTheDirectShortcut() {
+        television("other");
+        try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
+            c.get().findViewById(R.id.a11yButton).performClick();
+            assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS,
+                    Shadows.shadowOf(c.get()).getNextStartedActivity().getAction());
+        }
+    }
+
+    @Test public void g05HomeUsesTheSameSettingsRouteWithoutNewTask() throws Exception {
+        television("G05");
+        enableHome();
+        arm(620_000);
+        try (var c=Robolectric.buildActivity(HomeActivity.class).setup()) {
+            A11yRepair repair=ReflectionHelpers.getField(c.get(),"repair");
+            repair.openSettings();
+            var target=Shadows.shadowOf(c.get()).getNextStartedActivityForResult();
+            assertEquals(Settings.ACTION_SETTINGS,target.intent.getAction());
+            assertEquals(0,target.intent.getFlags() & Intent.FLAG_ACTIVITY_NEW_TASK);
+            repair.result(target.requestCode);
+            assertFalse(A11yRepair.settingsPending());
         }
     }
 }

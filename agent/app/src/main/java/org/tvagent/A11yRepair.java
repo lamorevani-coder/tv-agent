@@ -6,6 +6,9 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.UiModeManager;
+import android.content.res.Configuration;
+import android.os.Build;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Handler;
@@ -30,6 +33,14 @@ public final class A11yRepair {
     private static WeakReference<A11yRepair> panel = new WeakReference<>(null);
     private static long panelGeneration;
     private long settingsUntil;
+    private static final class Trip {
+        final String route;
+        final long requestedAt = System.currentTimeMillis();
+        volatile long windowEventAt, returnedAt;
+        Trip(boolean root) { route = root ? "settings" : "accessibility"; }
+    }
+    private static volatile Trip lastTrip;
+    private Trip trip;
     private final Activity host;
     private final BooleanSupplier available;
     private final Runnable check = this::offer;
@@ -153,15 +164,43 @@ public final class A11yRepair {
         UI.postDelayed(check,500);
     }
 
+    // On Android 11 TV the accessibility shortcut can silently finish.
+    // Use the same entry point as the working Settings tile, even when
+    // Accessibility itself is disconnected. No service is toggled by the app.
+    static boolean useTvSettings(Context ctx) {
+        UiModeManager mode = ctx.getSystemService(UiModeManager.class);
+        return Build.VERSION.SDK_INT == Build.VERSION_CODES.R
+                && "G05".equalsIgnoreCase(Build.DEVICE) && mode != null
+                && mode.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+    }
+
+    private boolean launch(boolean root, int request) {
+        String action = root ? Settings.ACTION_SETTINGS : Settings.ACTION_ACCESSIBILITY_SETTINGS;
+        try {
+            host.startActivityForResult(new Intent(action), request);
+            return true;
+        } catch (android.content.ActivityNotFoundException | SecurityException unavailable) {
+            return false;
+        }
+    }
+
     public void openSettings() {
         long start = session(host,System.currentTimeMillis());
         int request = start == 0 ? REQUEST : REPAIR_REQUEST;
         try {
-            // Keep the caller underneath Settings. No HOME intent or NEW_TASK.
-            host.startActivityForResult(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),request);
+            boolean root = useTvSettings(host);
+            if (!launch(root, request)) {
+                root = !root;
+                if (!launch(root, request)) {
+                    Toast.makeText(host, R.string.a11y_fallback, Toast.LENGTH_LONG).show();
+                    return;
+                }
+            }
+            lastTrip = trip = new Trip(root);
             settingsUntil = SystemClock.elapsedRealtime() + WINDOW;
             panel = new WeakReference<>(this);
             panelGeneration++;
+            if (root) Toast.makeText(host, R.string.a11y_route, Toast.LENGTH_LONG).show();
             if (start != 0) {
                 mark(host,start,"shown");
                 mark(host,start,"settings");
@@ -180,11 +219,31 @@ public final class A11yRepair {
                 && SystemClock.elapsedRealtime() < owner.settingsUntil;
     }
 
+    // A window event is separate from the intent and from a successful bind.
+    // Do not collect window titles, node text, or activity outside a trip.
+    static void settingsEvent(String pkg) {
+        A11yRepair owner = panel.get();
+        if (owner == null || owner.trip.windowEventAt != 0 || !settingsPending()) return;
+        if ("com.android.tv.settings".equals(pkg) || "com.android.settings".equals(pkg)
+                || "com.tcl.settings".equals(pkg)) owner.trip.windowEventAt = System.currentTimeMillis();
+    }
+
+    static JSONObject tripReport() throws org.json.JSONException {
+        Trip trip = lastTrip;
+        if (trip == null) return null;
+        JSONObject report = new JSONObject().put("route", trip.route)
+                .put("requested_at", trip.requestedAt);
+        if (trip.windowEventAt > 0) report.put("settings_event_at", trip.windowEventAt);
+        if (trip.returnedAt > 0) report.put("returned_at", trip.returnedAt);
+        return report;
+    }
+
     public static long settingsGeneration() { return panelGeneration; }
 
     public void result(int requestCode) {
         if (requestCode != REQUEST && requestCode != REPAIR_REQUEST) return;
         if (panel.get() == this) {
+            trip.returnedAt = System.currentTimeMillis();
             panel.clear();
             panelGeneration++;
         }

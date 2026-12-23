@@ -15,6 +15,15 @@ source build/manual/tv1-defaults.env
 ROOT=~/workspace/tools/android-tv
 export JAVA_HOME=$ROOT/jdk
 export PATH="$JAVA_HOME/bin:$PATH"
+# Only the preconfigured tv-1 build is tied to the existing installation.
+# The standard debug build remains available without the device signing key.
+expected=cf90bb7db14f8b4f6849e4b81fbd7f79e751b2c5ca44bd46b5143be7c1ee20e0
+actual=$(keytool -exportcert -keystore build/manual/debug.keystore -alias androiddebugkey \
+    -storepass android | sha256sum | cut -d" " -f1)
+if [[ "$actual" != "$expected" ]]; then
+    echo "tv-1 signing certificate differs from version 36. Build stopped." >&2
+    exit 1
+fi
 BT=$ROOT/sdk/build-tools/34.0.0
 AJAR=$ROOT/sdk/platforms/android-34/android.jar
 CP="$AJAR:build-libs/okhttp-4.12.0.jar:build-libs/okio-jvm-3.6.0.jar:build-libs/kotlin-stdlib-1.9.20.jar:build-libs/annotations-13.0.jar"
@@ -26,8 +35,8 @@ public final class BuildConfig {
     public static final boolean DEBUG = true;
     public static final String APPLICATION_ID = "org.tvagent";
     public static final String BUILD_TYPE = "debug";
-    public static final int VERSION_CODE = 36;
-    public static final String VERSION_NAME = "0.3.2";
+    public static final int VERSION_CODE = 37;
+    public static final String VERSION_NAME = "0.3.3";
     public static final String DEFAULT_RELAY_URL = "$TV1_RELAY_URL";
     public static final String DEFAULT_TOKEN = "$TV1_TOKEN";
     public static final String DEFAULT_DEVICE_ID = "$TV1_DEVICE_ID";
@@ -40,7 +49,7 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<ma
 $BT/aapt2 compile --dir app/src/main/res -o build/manual/compiled/res.zip
 $BT/aapt2 link -o build/manual/base.apk -I "$AJAR" --manifest build/manual/AndroidManifest.xml \
     --java build/manual/gen --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 36 --version-name 0.3.2 build/manual/compiled/res.zip
+    --version-code 37 --version-name 0.3.3 build/manual/compiled/res.zip
 find app/src/main/java build/manual/gen -name "*.java" > build/manual/sources.txt
 javac -encoding UTF-8 -source 17 -target 17 -cp "$CP" -d build/manual/classes @build/manual/sources.txt
 jar cf build/manual/classes.jar -C build/manual/classes .
@@ -50,9 +59,6 @@ $BT/d8 --lib "$AJAR" --output build/manual/dex build/manual/classes.jar \
 cp build/manual/base.apk build/manual/app-withdex.apk
 (cd build/manual/dex && zip -q ../app-withdex.apk classes.dex)
 $BT/zipalign -f 4 build/manual/app-withdex.apk build/manual/app-aligned.apk
-[ -f build/manual/debug.keystore ] || keytool -genkeypair -keystore build/manual/debug.keystore \
-    -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
-    -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 $BT/apksigner sign --ks build/manual/debug.keystore --ks-pass pass:android --key-pass pass:android \
     --out app/build/outputs/apk/debug/app-tv1.apk build/manual/app-aligned.apk
 $BT/apksigner verify app/build/outputs/apk/debug/app-tv1.apk

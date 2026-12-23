@@ -33,6 +33,7 @@ public class TvAccessibilityService extends AccessibilityService {
         if (event != null && event.getPackageName() != null
                 && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             foregroundPackage = event.getPackageName().toString();
+            A11yRepair.settingsEvent(foregroundPackage);
             ModuleRegistry.dispatchWindowForeground(foregroundPackage);
         }
     }

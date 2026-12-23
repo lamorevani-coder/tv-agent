@@ -48,6 +48,8 @@ public final class Capabilities {
             caps.put("accessibility_enabled", health.optBoolean("secure_enabled")
                     || health.optBoolean("service_connected"));
             caps.put("a11y", health);
+            JSONObject trip = A11yRepair.tripReport();
+            if (trip != null) caps.put("a11y_settings_trip", trip);
             A11yHealth.observe(ctx, health);
             JSONObject recovery = A11yHealth.recoveryReport(ctx);
             if (recovery != null) caps.put("a11y_recovery", recovery);
