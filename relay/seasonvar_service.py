@@ -177,6 +177,137 @@ def get_search(query):
     return cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
 
 
+# ---------------------------------------------------------------- catalog
+# The site's own catalog filter is a JS form on the home page whose
+# handler (svfunc.fChange/fShowResult in main.min.js) POSTs the filter
+# object to /index.php; the count call (countFilter=yes) returns the
+# plain number of matches and the result call returns the WHOLE filtered
+# list as plain anchors <a data-id href="/serial-….html">title</a>
+# grouped under alphabet tabs -- no posters, no ratings, NO server-side
+# pagination (verified live from rs8000 2026-12-29: only=rus -> 7727,
+# only=eng -> 26536, all -> 34263, genre 6 -> 3480, year 2024 -> 2341,
+# country США -> 6927; result for rus = 1.25 MB / 7727 anchors).
+# The service therefore parses the full list once (cached, TTL 600 s)
+# and paginates it HERE; posters are derived from the id, the same URL
+# the site's /serialinfo/<id>/ tooltip serves:
+# //cdn.svstat.net/oblojka/<id>.jpg (verified live 2026-12-29).
+GENRES = [
+    (19, "Discovery&BBC"), (1, "анимационные"), (18, "аниме"),
+    (5, "боевики"), (6, "детективы"), (13, "документальные"),
+    (8, "драмы"), (14, "исторические"), (17, "комедия"),
+    (9, "криминальные"), (4, "мелодрамы"), (15, "мистические"),
+    (10, "отечественные"), (11, "приключения"), (20, "реалити-шоу"),
+    (12, "семейные"), (21, "театр"), (16, "триллеры"), (7, "ужасы"),
+    (2, "фантастические"), (3, "фэнтези"),
+]
+# Country <option> values of the site's filter, verbatim (107; the site
+# itself carries a corrupted "США<text>" option and the Мексикa/Мексика
+# and Таиланд/Тайланд duplicates -- values kept as the site's DB has
+# them, the corrupted one restored to "США").
+COUNTRIES = ["Австралия", "Австрия", "Азербайджан", "Аргентина", "Армения", "Бангладеш", "Беларусь", "Белиз", "Бельгия", "Болгария", "Босния и Герцеговина", "Бразилия", "Великобритания", "Венгрия", "Венесуэла", "Вьетнам", "Гватемала", "Германия", "Голландия", "Гонконг", "Греция", "Грузия", "Дания", "Доминика", "Доминикана", "Египет", "Израиль", "Индия", "Индонезия", "Иордания", "Ирак", "Иран", "Ирландия", "Исландия", "Испания", "Италия", "Казахстан", "Камерун", "Канада", "Катар", "Кения", "Кипр", "Китай", "Колумбия", "Корея Северная", "Корея Южная", "Коста-Рика", "Куба", "Кувейт", "Кыргызстан", "Латвия", "Ливан", "Литва", "Люксембург", "Малайзия", "Мальта", "Марокко", "Мексикa", "Мексика", "Молдова", "Монголия", "Нигерия", "Нидерланды", "Новая Зеландия", "Норвегия", "ОАЭ", "Оман", "Пакистан", "Перу", "Польша", "Португалия", "Пуэрто Рико", "Россия", "Румыния", "Саудовская Аравия", "Сербия", "Сингапур", "Сирия", "Словакия", "Словения", "СССР", "США", "Судан", "Таиланд", "Тайвань", "Тайланд", "Тунис", "Турция", "Узбекистан", "Украина", "Уругвай", "Филиппины", "Финляндия", "Франция", "ФРГ", "Хорватия", "Черногория", "Чехия", "Чехословакия", "Чили", "Швейцария", "Швеция", "Шотландия", "Эстония", "ЮАР", "Югославия", "Япония"]
+YEARS = list(range(2027, 1948, -1))  # the site's year <select>: 2027..1949
+# our sort key -> (site sortTo value, russian label); site values are
+# the <option> values of its sort select (name/kinopoisk/imdb/god/view/
+# newest), labels its option texts.
+SORTS = {
+    "added": ("newest", "По добавлению"),
+    "popularity": ("view", "По популярности"),
+    "kinopoisk": ("kinopoisk", "По Кинопоиску"),
+    "imdb": ("imdb", "По IMDb"),
+    "year": ("god", "По году"),
+    "title": ("name", "По названию"),
+}
+ORIGINS = {
+    "all": ("", "Все сериалы"),
+    "russian": ("rus", "Российские"),
+    "foreign": ("eng", "Зарубежные"),
+}
+CATALOG_PER_PAGE = 40
+
+
+def get_filters():
+    return {
+        "origins": [{"key": k, "label": v[1]} for k, v in ORIGINS.items()],
+        "genres": [{"id": gid, "name": name} for gid, name in GENRES],
+        "countries": list(COUNTRIES),
+        "years": list(YEARS),
+        "sorts": [{"key": k, "label": v[1]} for k, v in SORTS.items()],
+    }
+
+
+def _fetch_catalog_list(origin, country, genre, year, sort):
+    """One full filtered list from the site's own filter endpoint."""
+    form = [("filter[only]", ORIGINS[origin][0])]
+    if country:
+        form.append(("filter[quotC][]", country))
+    if genre:
+        form.append(("filter[quotG][]", str(genre)))
+    if year:
+        form.append(("filter[quotY][]", str(year)))
+    form.append(("filter[sortTo][]", SORTS[sort][0]))
+    data = urllib.parse.urlencode(form).encode()
+    req = urllib.request.Request(BASE + "/index.php", data=data)
+    req.add_header("Referer", BASE + "/")
+    with _opener.open(req, timeout=60) as r:
+        html = r.read().decode("utf-8", "replace")
+    out, seen = [], set()
+    for pid, href, title in re.findall(
+            r'<a data-id="(\d+)" href="(/serial-[^"]+\.html)"[^>]*>\s*([^<]+?)\s*</a>',
+            html, re.S):
+        pid = int(pid)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append({
+            "page_id": pid,
+            "title": title.strip(),
+            "url": BASE + href,
+            "poster": "https://cdn.svstat.net/oblojka/%d.jpg" % pid,
+        })
+    return out
+
+
+def get_catalog(origin="all", country=None, genre=None, year=None,
+                sort="added", page=1):
+    if origin not in ORIGINS:
+        raise ValueError("bad_origin")
+    if sort not in SORTS:
+        raise ValueError("bad_sort")
+    if country and country not in COUNTRIES:
+        raise ValueError("bad_country")
+    if genre:
+        try:
+            genre = int(genre)
+        except (TypeError, ValueError):
+            raise ValueError("bad_genre")
+        if genre not in dict(GENRES):
+            raise ValueError("bad_genre")
+    if year:
+        try:
+            year = int(year)
+        except (TypeError, ValueError):
+            raise ValueError("bad_year")
+    key = "catalog_%s_%s_%s_%s_%s.json" % (
+        origin, country or "-", genre or "-", year or "-", sort)
+    items = cached(key, CACHE_TTL, lambda: _fetch_catalog_list(
+        origin, country, genre, year, sort))
+    total = len(items)
+    pages = max(1, (total + CATALOG_PER_PAGE - 1) // CATALOG_PER_PAGE)
+    try:
+        page = int(page)
+    except (TypeError, ValueError):
+        page = 1
+    page = min(max(1, page), pages)
+    lo = (page - 1) * CATALOG_PER_PAGE
+    return {
+        "total": total, "page": page, "pages": pages,
+        "per_page": CATALOG_PER_PAGE,
+        "origin": origin, "country": country, "genre": genre,
+        "year": year, "sort": sort,
+        "items": items[lo:lo + CATALOG_PER_PAGE],
+    }
+
+
 # ----------------------------------------------------------------- serial
 def _decode_playerjs_files(field):
     """Decode the `file` obfuscation the site's own Playerjs uses and
@@ -415,6 +546,17 @@ class Handler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(u.query)
             if u.path == "/api/updates":
                 self._json({"ok": True, "items": get_updates()})
+            elif u.path == "/api/filters":
+                self._json({"ok": True, "filters": get_filters()})
+            elif u.path == "/api/catalog":
+                cat = get_catalog(
+                    origin=(qs.get("origin") or ["all"])[0],
+                    country=(qs.get("country") or [None])[0],
+                    genre=(qs.get("genre") or [None])[0],
+                    year=(qs.get("year") or [None])[0],
+                    sort=(qs.get("sort") or ["added"])[0],
+                    page=(qs.get("page") or ["1"])[0])
+                self._json({"ok": True, "catalog": cat})
             elif u.path == "/api/search":
                 q = (qs.get("q") or [""])[0]
                 if not q:
@@ -458,6 +600,13 @@ def main():
             print(json.dumps(get_updates(8), ensure_ascii=False, indent=1))
         elif mode == "search":
             print(json.dumps(get_search(sys.argv[3]), ensure_ascii=False, indent=1))
+        elif mode == "catalog":
+            kw = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
+            cat = get_catalog(**kw)
+            cat["items"] = cat["items"][:5]
+            print(json.dumps(cat, ensure_ascii=False, indent=1))
+        elif mode == "filters":
+            print(json.dumps(get_filters(), ensure_ascii=False, indent=1))
         elif mode == "serial":
             card = get_serial_by_url(sys.argv[3])
             # demo print: keep stream URLs truncated — they are session links

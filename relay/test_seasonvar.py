@@ -16,6 +16,8 @@ FAKE = {
     "/api/search": {"ok": True, "items": [{"page_id": 7216, "title": "Декстер", "title_en": "Dexter", "seasons": 8, "url": "https://seasonvar.ru/serial-7216-x.html", "poster": None}]},
     "/api/serial": {"ok": True, "serial": {"title": "Декстер", "translations": []}},
     "/api/play": {"ok": True, "play": {"file": "https://cdn.example/ep1.mp4", "title": "1 серия", "serial_title": "Декстер", "translation": "0", "session": "guest"}},
+    "/api/filters": {"ok": True, "filters": {"genres": [{"id": 6, "name": "детективы"}], "countries": ["Россия", "США"], "years": [2026, 2025], "sorts": [{"key": "added", "label": "По добавлению"}], "origins": [{"key": "russian", "label": "Российские"}]}},
+    "/api/catalog": {"ok": True, "catalog": {"total": 1, "page": 1, "pages": 1, "items": [{"page_id": 7216, "title": "Декстер", "url": "https://seasonvar.ru/serial-7216-x.html", "poster": "https://cdn.svstat.net/oblojka/7216.jpg"}]}},
 }
 
 
@@ -60,6 +62,8 @@ class SeasonvarTests(unittest.IsolatedAsyncioTestCase):
     def test_scopes(self):
         self.assertEqual(relay.scope_for_action("seasonvar.search"), "observe")
         self.assertEqual(relay.scope_for_action("seasonvar.card"), "observe")
+        self.assertEqual(relay.scope_for_action("seasonvar.catalog"), "observe")
+        self.assertEqual(relay.scope_for_action("seasonvar.filters"), "observe")
         self.assertEqual(relay.scope_for_action("seasonvar.play"), "media")
 
     def test_profile_advertises_seasonvar_when_active(self):
@@ -69,7 +73,8 @@ class SeasonvarTests(unittest.IsolatedAsyncioTestCase):
                   "screen": {"width": 1920}, "accessibility_enabled": True}
         prof = relay.build_profile(report)
         for a in ("seasonvar.status", "seasonvar.updates", "seasonvar.search",
-                  "seasonvar.card", "seasonvar.play", "seasonvar.resume"):
+                  "seasonvar.card", "seasonvar.catalog", "seasonvar.filters",
+                  "seasonvar.play", "seasonvar.resume"):
             self.assertIn(a, prof["supported_actions"])
         report["active_modules"] = ["home", "media"]
         prof = relay.build_profile(report)
@@ -123,6 +128,34 @@ class SeasonvarTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d["result"]["session"], "guest")
         self.assertTrue(d["result"]["enabled"])
         await ws.close()
+
+    async def test_cmd_catalog_and_filters(self):
+        ws = await self._connect_agent()
+        r = await self.client.post("/cmd", headers=self.key, json={
+            "device": "tv-1", "action": "seasonvar.catalog",
+            "args": {"origin": "russian", "genre": 6, "page": 2}})
+        d = await r.json()
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["result"]["catalog"]["items"][0]["title"], "Декстер")
+        r = await self.client.post("/cmd", headers=self.key, json={
+            "device": "tv-1", "action": "seasonvar.filters", "args": {}})
+        d = await r.json()
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["result"]["filters"]["genres"][0]["name"], "детективы")
+        await ws.close()
+
+    async def test_agent_door_catalog_and_filters(self):
+        r = await self.client.get("/agent/seasonvar/catalog",
+                                  headers={"X-Device-Token": "tok-1"})
+        self.assertEqual(r.status, 200)
+        d = await r.json()
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["catalog"]["total"], 1)
+        r = await self.client.get("/agent/seasonvar/filters",
+                                  headers={"X-Device-Token": "tok-1"})
+        self.assertEqual(r.status, 200)
+        d = await r.json()
+        self.assertEqual(d["filters"]["countries"][0], "Россия")
 
     async def test_cmd_enable_is_owner_choice(self):
         ws = await self._connect_agent()
