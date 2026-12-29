@@ -10,6 +10,9 @@ import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.TimeZone;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /** The TV's own memory file (v0.2.14).
  *
@@ -66,8 +69,11 @@ public final class Knowledge {
 
     private static void writeAtomic(File f, String content) throws Exception {
         File tmp = new File(f.getParentFile(), "knowledge.md.tmp");
-        FileOutputStream out = new FileOutputStream(tmp);
-        try { out.write(content.getBytes("UTF-8")); } finally { out.close(); }
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(content.getBytes("UTF-8"));
+            out.flush();
+            out.getFD().sync();
+        }
         if (!tmp.renameTo(f)) throw new Exception("knowledge_write_failed");
     }
 
@@ -96,24 +102,28 @@ public final class Knowledge {
         synchronized (LOCK) {
             File f = ensure(ctx, deviceId);
             String content = readAll(f);
-            String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
+            SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm'Z'", Locale.US);
+            fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+            String stamp = fmt.format(new Date());
             String entry = "### " + stamp + " — " + (title.isEmpty() ? "запись" : title)
                     + " _(" + author + ")_\n\n" + text + "\n\n";
-            String marker = "## " + section + "\n";
-            int at = content.indexOf(marker);
+            Matcher m = Pattern.compile("(?m)^## " + Pattern.quote(section) + "[ \\t]*\\r?$")
+                    .matcher(content);
             String out;
-            if (at >= 0) {
-                int start = at + marker.length();
-                int nxt = content.indexOf("\n## ", start);
-                if (nxt == -1) {
-                    out = content.replaceAll("\n+$", "") + "\n\n" + entry;
+            if (m.find()) {
+                int start = m.end();
+                Matcher next = Pattern.compile("(?m)^## ").matcher(content);
+                if (next.find(start)) {
+                    int nxt = next.start();
+                    out = content.substring(0, nxt).replaceAll("\\s+$", "")
+                            + "\n\n" + entry + content.substring(nxt);
                 } else {
-                    out = content.substring(0, nxt).replaceAll("\n+$", "")
-                            + "\n\n" + entry + content.substring(nxt + 1);
+                    out = content.replaceAll("\\s+$", "") + "\n\n" + entry;
                 }
             } else {
-                out = content.replaceAll("\n+$", "") + "\n\n## " + section + "\n\n" + entry;
+                out = content.replaceAll("\\s+$", "") + "\n\n## " + section + "\n\n" + entry;
             }
+            if (out.length() > READ_CAP) throw new Exception("memory_full");
             writeAtomic(f, out);
             JSONObject r = new JSONObject();
             r.put("appended", entry.length());

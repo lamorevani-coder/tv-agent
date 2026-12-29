@@ -12,6 +12,7 @@ import android.os.HandlerThread;
 import android.view.Display;
 import android.view.View;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -75,8 +76,31 @@ public class Navigator {
 
     private static AccessibilityNodeInfo root(TvAccessibilityService s) throws NavError {
         AccessibilityNodeInfo r = s.getRootInActiveWindow();
-        if (r == null) throw new NavError("no_active_window");
-        return r;
+        if (r != null) return r;
+        // On Android TV, overlays/dialogs/quick-settings live in separate interactive windows.
+        try {
+            List<AccessibilityWindowInfo> windows = s.getWindows();
+            if (windows != null) {
+                AccessibilityWindowInfo best = null;
+                for (AccessibilityWindowInfo w : windows) {
+                    if (w == null) continue;
+                    AccessibilityNodeInfo wr = w.getRoot();
+                    if (wr == null) continue;
+                    if (w.isFocused() || w.isActive()) {
+                        return wr;
+                    }
+                    if (best == null || w.getLayer() > best.getLayer()) {
+                        best = w;
+                    }
+                    wr.recycle();
+                }
+                if (best != null) {
+                    AccessibilityNodeInfo wr = best.getRoot();
+                    if (wr != null) return wr;
+                }
+            }
+        } catch (Exception ignored) { }
+        throw new NavError("no_active_window");
     }
 
     // ---------------- ui.shot ----------------
@@ -94,20 +118,23 @@ public class Navigator {
     }
 
     private static final long SHOT_TIMEOUT_MS = 6000;
+    private static final int DEFAULT_SHOT_MAX_WIDTH = 1280;
+    private static final int DEFAULT_SHOT_QUALITY = 72;
 
-    /** Screenshot of the whole display (v0.2.9), via the platform
-     *  AccessibilityService.takeScreenshot (API 30+; the service
-     *  config declares canTakeScreenshot). The callback is awaited up
-     *  to 6 s. The HardwareBuffer is wrapped, copied into a software
-     *  bitmap (a hardware bitmap cannot be compressed directly) and
-     *  JPEG-encoded at quality 70. Honest failure: a protected (DRM /
-     *  FLAG_SECURE) window makes the platform refuse — the caller gets
-     *  NavError "screenshot_failed:<reason>", never a fake image. */
     public static Shot capture() throws Exception {
+        return capture(null);
+    }
+
+    /** Screenshot of the whole display (v0.2.9+), downscaled to max_width
+     *  (default 1280 px; 0 = native) to avoid 33 MB 4K ARGB copies on
+     *  low-RAM Android TVs. Honest failure on DRM/FLAG_SECURE/rate-limit. */
+    public static Shot capture(JSONObject args) throws Exception {
         TvAccessibilityService s = svc();
         if (android.os.Build.VERSION.SDK_INT < 30) {
             throw new NavError("screenshot_failed:api_below_30");
         }
+        final int maxWidth = args != null ? Math.max(0, args.optInt("max_width", DEFAULT_SHOT_MAX_WIDTH)) : DEFAULT_SHOT_MAX_WIDTH;
+        final int quality = args != null ? Math.max(30, Math.min(95, args.optInt("quality", DEFAULT_SHOT_QUALITY))) : DEFAULT_SHOT_QUALITY;
         final CountDownLatch latch = new CountDownLatch(1);
         final AtomicReference<Shot> okRef = new AtomicReference<>();
         final AtomicReference<String> errRef = new AtomicReference<>();
@@ -117,26 +144,40 @@ public class Navigator {
                     new AccessibilityService.TakeScreenshotCallback() {
                         @Override public void onSuccess(AccessibilityService.ScreenshotResult result) {
                             HardwareBuffer buffer = null;
+                            Bitmap hw = null;
+                            Bitmap soft = null;
+                            Bitmap outBmp = null;
                             try {
                                 buffer = result.getHardwareBuffer();
-                                Bitmap hw = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
+                                hw = Bitmap.wrapHardwareBuffer(buffer, result.getColorSpace());
                                 if (hw == null) { errRef.set("wrap_failed"); return; }
-                                Bitmap soft = hw.copy(Bitmap.Config.ARGB_8888, false);
-                                hw.recycle();
+                                soft = hw.copy(Bitmap.Config.ARGB_8888, false);
                                 if (soft == null) { errRef.set("copy_failed"); return; }
+                                outBmp = soft;
+                                if (maxWidth > 0 && soft.getWidth() > maxWidth) {
+                                    int targetH = Math.max(1, Math.round((float) soft.getHeight() * maxWidth / soft.getWidth()));
+                                    Bitmap scaled = Bitmap.createScaledBitmap(soft, maxWidth, targetH, true);
+                                    if (scaled != null) outBmp = scaled;
+                                }
                                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                                soft.compress(Bitmap.CompressFormat.JPEG, 70, bos);
-                                okRef.set(new Shot(bos.toByteArray(), soft.getWidth(), soft.getHeight()));
-                                soft.recycle();
-                            } catch (Exception e) {
+                                outBmp.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+                                okRef.set(new Shot(bos.toByteArray(), outBmp.getWidth(), outBmp.getHeight()));
+                            } catch (Exception | OutOfMemoryError e) {
                                 errRef.set("encode_failed");
                             } finally {
+                                if (outBmp != null && outBmp != soft) outBmp.recycle();
+                                if (soft != null) soft.recycle();
+                                if (hw != null) hw.recycle();
                                 if (buffer != null) buffer.close();
                                 latch.countDown();
                             }
                         }
                         @Override public void onFailure(int errorCode) {
-                            errRef.set("error_code_" + errorCode);
+                            if (errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                                errRef.set("rate_limited");
+                            } else {
+                                errRef.set("error_code_" + errorCode);
+                            }
                             latch.countDown();
                         }
                     });
@@ -157,17 +198,21 @@ public class Navigator {
     public static JSONObject tree() throws Exception {
         TvAccessibilityService s = svc();
         AccessibilityNodeInfo r = root(s);
-        JSONObject out = new JSONObject();
-        CharSequence pkg = r.getPackageName();
-        out.put("package", pkg != null ? pkg.toString()
-                : (TvAccessibilityService.foregroundPackage != null
-                        ? TvAccessibilityService.foregroundPackage : JSONObject.NULL));
-        JSONArray nodes = new JSONArray();
-        int[] counters = {0, 0}; // emitted, visited
-        walk(r, 0, nodes, counters);
-        out.put("nodes", nodes);
-        out.put("truncated", counters[0] >= TREE_MAX_NODES || counters[1] >= TREE_MAX_VISITED);
-        return out;
+        try {
+            JSONObject out = new JSONObject();
+            CharSequence pkg = r.getPackageName();
+            out.put("package", pkg != null ? pkg.toString()
+                    : (TvAccessibilityService.foregroundPackage != null
+                            ? TvAccessibilityService.foregroundPackage : JSONObject.NULL));
+            JSONArray nodes = new JSONArray();
+            int[] counters = {0, 0}; // emitted, visited
+            walk(r, 0, nodes, counters);
+            out.put("nodes", nodes);
+            out.put("truncated", counters[0] >= TREE_MAX_NODES || counters[1] >= TREE_MAX_VISITED);
+            return out;
+        } finally {
+            r.recycle();
+        }
     }
 
     private static void walk(AccessibilityNodeInfo n, int depth, JSONArray out, int[] counters) {
@@ -181,25 +226,26 @@ public class Navigator {
         int kids = n.getChildCount();
         for (int i = 0; i < kids; i++) {
             AccessibilityNodeInfo c = null;
-            try { c = n.getChild(i); } catch (Exception ignored) { }
-            if (c != null) {
-                walk(c, depth + 1, out, counters);
-                c.recycle();
+            try {
+                c = n.getChild(i);
+                if (c != null) walk(c, depth + 1, out, counters);
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.recycle();
             }
         }
     }
 
     /** A node is worth reporting if it carries text/a description or is
-     *  interactive/stateful. Empty containers are skipped (their children
-     *  are still walked, with their true depth). */
+     *  interactive/stateful/scrollable. Empty containers are skipped. */
     private static boolean isSignificant(AccessibilityNodeInfo n) {
         CharSequence t = n.getText();
         if (t != null && t.length() > 0) return true;
         CharSequence d = n.getContentDescription();
         if (d != null && d.length() > 0) return true;
         return n.isClickable() || n.isFocusable() || n.isEditable()
-                || n.isCheckable() || n.isSelected() || n.isFocused()
-                || n.isAccessibilityFocused() || n.isLongClickable();
+                || n.isScrollable() || n.isCheckable() || n.isSelected()
+                || n.isFocused() || n.isAccessibilityFocused() || n.isLongClickable();
     }
 
     private static JSONObject describe(AccessibilityNodeInfo n, int depth) throws Exception {
@@ -210,11 +256,19 @@ public class Navigator {
         o.put("desc", d != null ? d.toString() : "");
         CharSequence c = n.getClassName();
         o.put("class", c != null ? c.toString() : "");
+        String vid = n.getViewIdResourceName();
+        if (vid != null && !vid.isEmpty()) o.put("id", vid);
         o.put("clickable", n.isClickable());
+        o.put("long_clickable", n.isLongClickable());
+        o.put("scrollable", n.isScrollable());
         o.put("focusable", n.isFocusable());
         o.put("focused", n.isFocused());
         o.put("afocused", n.isAccessibilityFocused());
         o.put("selected", n.isSelected());
+        o.put("checkable", n.isCheckable());
+        o.put("checked", n.isChecked());
+        o.put("enabled", n.isEnabled());
+        o.put("visible", n.isVisibleToUser());
         o.put("editable", n.isEditable());
         o.put("depth", depth);
         Rect b = new Rect();
@@ -452,67 +506,73 @@ public class Navigator {
      *  season/voice rows exceeded). No clickable ancestor up to the
      *  root — node_not_clickable. */
     public static JSONObject click(JSONObject args) throws Exception {
+        return clickInternal(args, false);
+    }
+
+    public static JSONObject longClick(JSONObject args) throws Exception {
+        return clickInternal(args, true);
+    }
+
+    private static JSONObject clickInternal(JSONObject args, boolean longAction) throws Exception {
         TvAccessibilityService s = svc();
         AccessibilityNodeInfo r = root(s);
-        String textNeedle = args.optString("text", "").toLowerCase(Locale.ROOT);
-        String descNeedle = args.optString("desc", "").toLowerCase(Locale.ROOT);
-        int nth = Math.max(0, args.optInt("nth", 0));
-        List<ClickMatch> own = new ArrayList<>();
-        List<ClickMatch> subtree = new ArrayList<>();
-        Set<Integer> subtreeMarked = new HashSet<>();
-        List<PathFrame> path = new ArrayList<>();
-        int[] visited = {0};
-        int[] order = {0};
-        collectClickMatches(r, 0, textNeedle, descNeedle,
-                own, subtree, subtreeMarked, path, visited, order);
-        // Subtree matches are marked at the moment their first matching
-        // descendant is visited, which is not necessarily their own
-        // tree order (an ancestor shared by several branches is marked
-        // from the first branch that matches) — restore traversal
-        // order inside the group.
-        Collections.sort(subtree, new Comparator<ClickMatch>() {
-            @Override public int compare(ClickMatch a, ClickMatch b) {
-                return Integer.compare(a.order, b.order);
+        try {
+            String textNeedle = args.optString("text", "").toLowerCase(Locale.ROOT);
+            String descNeedle = args.optString("desc", "").toLowerCase(Locale.ROOT);
+            String idNeedle = args.optString("id", "").toLowerCase(Locale.ROOT);
+            boolean visibleOnly = args.optBoolean("visible_only", true);
+            int nth = Math.max(0, args.optInt("nth", 0));
+            List<ClickMatch> own = new ArrayList<>();
+            List<ClickMatch> subtree = new ArrayList<>();
+            Set<Integer> subtreeMarked = new HashSet<>();
+            List<PathFrame> path = new ArrayList<>();
+            int[] visited = {0};
+            int[] order = {0};
+            collectClickMatches(r, 0, textNeedle, descNeedle, idNeedle, visibleOnly,
+                    own, subtree, subtreeMarked, path, visited, order);
+            Collections.sort(subtree, (a, b) -> Integer.compare(a.order, b.order));
+            List<ClickMatch> all = new ArrayList<>(own);
+            all.addAll(subtree);
+            int matched = all.size();
+            if (nth >= matched) {
+                for (ClickMatch m : all) m.node.recycle();
+                throw new NavError("node_not_found");
             }
-        });
-        List<ClickMatch> all = new ArrayList<>(own);
-        all.addAll(subtree);
-        int matched = all.size();
-        if (nth >= matched) {
-            for (ClickMatch m : all) m.node.recycle();
-            throw new NavError("node_not_found");
-        }
-        ClickMatch pick = all.get(nth);
-        AccessibilityNodeInfo node = pick.node;
-        String matchVia = pick.via;
-        for (int i = 0; i < matched; i++) {
-            if (i != nth) all.get(i).node.recycle();
-        }
-        // Climb to the clickable ancestor: up to 15 levels, or to the
-        // root of the window tree if it comes first.
-        AccessibilityNodeInfo n = node;
-        for (int level = 0; level < 15 && n != null; level++) {
-            if (n.isClickable()) {
-                boolean clickedOk = n.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                JSONObject out = new JSONObject();
-                out.put("clicked", describe(n, 0));
-                out.put("click_ok", clickedOk);
-                out.put("matched", matched);
-                out.put("match_via", matchVia);
+            ClickMatch pick = all.get(nth);
+            AccessibilityNodeInfo node = pick.node;
+            String matchVia = pick.via;
+            for (int i = 0; i < matched; i++) {
+                if (i != nth) all.get(i).node.recycle();
+            }
+            int action = longAction ? AccessibilityNodeInfo.ACTION_LONG_CLICK : AccessibilityNodeInfo.ACTION_CLICK;
+            AccessibilityNodeInfo n = node;
+            for (int level = 0; level < 15 && n != null; level++) {
+                boolean eligible = longAction ? n.isLongClickable() : n.isClickable();
+                if (eligible) {
+                    boolean clickedOk = n.performAction(action);
+                    JSONObject out = new JSONObject();
+                    out.put("clicked", describe(n, 0));
+                    out.put("click_ok", clickedOk);
+                    out.put("long_click", longAction);
+                    out.put("matched", matched);
+                    out.put("match_via", matchVia);
+                    if (n != node) n.recycle();
+                    node.recycle();
+                    return out;
+                }
+                AccessibilityNodeInfo parent = null;
+                if (level < 14) {
+                    try { parent = n.getParent(); } catch (Exception ignored) { }
+                }
                 if (n != node) n.recycle();
-                node.recycle();
-                return out;
+                n = parent;
             }
-            AccessibilityNodeInfo parent = null;
-            if (level < 14) {
-                try { parent = n.getParent(); } catch (Exception ignored) { }
-            }
-            if (n != node) n.recycle();
-            n = parent;
+            if (n != null && n != node) n.recycle();
+            node.recycle();
+            throw new NavError("node_not_clickable");
+        } finally {
+            r.recycle();
         }
-        if (n != null && n != node) n.recycle();
-        node.recycle();
-        throw new NavError("node_not_clickable");
     }
 
     /** One ui.click match: an obtained node plus how it matched. */
@@ -545,7 +605,9 @@ public class Navigator {
     }
 
     private static boolean matchesNeedle(AccessibilityNodeInfo n,
-                                         String textNeedle, String descNeedle) {
+                                         String textNeedle, String descNeedle,
+                                         String idNeedle, boolean visibleOnly) {
+        if (visibleOnly && !n.isVisibleToUser()) return false;
         if (!textNeedle.isEmpty()) {
             CharSequence t = n.getText();
             if (t != null && t.toString().toLowerCase(Locale.ROOT).contains(textNeedle)) return true;
@@ -554,11 +616,16 @@ public class Navigator {
             CharSequence d = n.getContentDescription();
             if (d != null && d.toString().toLowerCase(Locale.ROOT).contains(descNeedle)) return true;
         }
+        if (!idNeedle.isEmpty()) {
+            String vid = n.getViewIdResourceName();
+            if (vid != null && vid.toLowerCase(Locale.ROOT).contains(idNeedle)) return true;
+        }
         return false;
     }
 
     private static void collectClickMatches(AccessibilityNodeInfo n, int depth,
                                             String textNeedle, String descNeedle,
+                                            String idNeedle, boolean visibleOnly,
                                             List<ClickMatch> own, List<ClickMatch> subtree,
                                             Set<Integer> subtreeMarked, List<PathFrame> path,
                                             int[] visited, int[] order) {
@@ -566,7 +633,7 @@ public class Navigator {
         if (visited[0] >= TREE_MAX_VISITED) return;
         visited[0]++;
         int myOrder = order[0]++;
-        boolean ownHit = matchesNeedle(n, textNeedle, descNeedle);
+        boolean ownHit = matchesNeedle(n, textNeedle, descNeedle, idNeedle, visibleOnly);
         if (ownHit) {
             own.add(new ClickMatch(AccessibilityNodeInfo.obtain(n), myOrder, "own"));
             // Ancestors up to 4 levels above a matching node match by
@@ -587,11 +654,15 @@ public class Navigator {
         int kids = n.getChildCount();
         for (int i = 0; i < kids; i++) {
             AccessibilityNodeInfo c = null;
-            try { c = n.getChild(i); } catch (Exception ignored) { }
-            if (c != null) {
-                collectClickMatches(c, depth + 1, textNeedle, descNeedle,
-                        own, subtree, subtreeMarked, path, visited, order);
-                c.recycle();
+            try {
+                c = n.getChild(i);
+                if (c != null) {
+                    collectClickMatches(c, depth + 1, textNeedle, descNeedle, idNeedle, visibleOnly,
+                            own, subtree, subtreeMarked, path, visited, order);
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) c.recycle();
             }
         }
         path.remove(path.size() - 1);
@@ -678,67 +749,81 @@ public class Navigator {
     public static JSONObject scroll(JSONObject args) throws Exception {
         TvAccessibilityService s = svc();
         AccessibilityNodeInfo r = root(s);
-        String dir = args != null ? args.optString("dir", "down") : "down";
-        dir = dir.toLowerCase(Locale.ROOT);
-        final int action;
-        if (dir.isEmpty() || "down".equals(dir)) {
-            action = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
-        } else if ("up".equals(dir)) {
-            action = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
-        } else {
-            throw new NavError("bad_direction");
-        }
-        String classContains = args != null ? args.optString("class_contains", "") : "";
-        classContains = classContains.trim().toLowerCase(Locale.ROOT);
-        List<ScrollCandidate> collected = new ArrayList<>();
-        int[] visited = {0};
-        collectScrollable(r, 0, collected, visited);
         List<ScrollCandidate> candidates = new ArrayList<>();
-        for (ScrollCandidate c : collected) {
-            if (classContains.isEmpty()
-                    || classNameOf(c.node).toLowerCase(Locale.ROOT).contains(classContains)) {
-                candidates.add(c);
+        try {
+            String dir = args != null ? args.optString("dir", "down") : "down";
+            dir = dir.toLowerCase(Locale.ROOT);
+            final int primaryAction;
+            final int fallbackAction;
+            if (dir.isEmpty() || "down".equals(dir)) {
+                primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_DOWN.getId();
+                fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+            } else if ("up".equals(dir)) {
+                primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_UP.getId();
+                fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+            } else if ("right".equals(dir)) {
+                primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.getId();
+                fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+            } else if ("left".equals(dir)) {
+                primaryAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.getId();
+                fallbackAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
             } else {
-                c.node.recycle();
+                throw new NavError("bad_direction");
             }
-        }
-        if (candidates.isEmpty()) {
-            throw new NavError("no_scrollable_node");
-        }
-        Collections.sort(candidates, new Comparator<ScrollCandidate>() {
-            @Override public int compare(ScrollCandidate a, ScrollCandidate b) {
-                return Long.compare(b.area, a.area);
+            String classContains = args != null ? args.optString("class_contains", "").trim().toLowerCase(Locale.ROOT) : "";
+            String idNeedle = args != null ? args.optString("id", "").trim().toLowerCase(Locale.ROOT) : "";
+            List<ScrollCandidate> collected = new ArrayList<>();
+            int[] visited = {0};
+            collectScrollable(r, 0, collected, visited);
+            for (ScrollCandidate c : collected) {
+                String vid = c.node.getViewIdResourceName();
+                boolean classOk = classContains.isEmpty()
+                        || classNameOf(c.node).toLowerCase(Locale.ROOT).contains(classContains);
+                boolean idOk = idNeedle.isEmpty()
+                        || (vid != null && vid.toLowerCase(Locale.ROOT).contains(idNeedle));
+                if (classOk && idOk) {
+                    candidates.add(c);
+                } else {
+                    c.node.recycle();
+                }
             }
-        });
-        // Attempt order: non-pagers first (largest-first), pagers last.
-        List<ScrollCandidate> order = new ArrayList<>();
-        for (ScrollCandidate c : candidates) if (!isPager(c.node)) order.add(c);
-        for (ScrollCandidate c : candidates) if (isPager(c.node)) order.add(c);
-        boolean scrolled = false;
-        JSONObject used = null;
-        boolean usedPager = false;
-        int tries = Math.min(3, order.size());
-        for (int i = 0; i < tries; i++) {
-            ScrollCandidate cand = order.get(i);
-            boolean okAction = false;
-            try { okAction = cand.node.performAction(action); } catch (Exception ignored) { }
-            if (okAction) {
-                scrolled = true;
-                used = scrollNode(cand.node);
-                usedPager = isPager(cand.node);
-                break;
+            if (candidates.isEmpty()) throw new NavError("no_scrollable_node");
+            Collections.sort(candidates, (a, b) -> Long.compare(b.area, a.area));
+            List<ScrollCandidate> order = new ArrayList<>();
+            for (ScrollCandidate c : candidates) if (!isPager(c.node)) order.add(c);
+            for (ScrollCandidate c : candidates) if (isPager(c.node)) order.add(c);
+            boolean scrolled = false;
+            JSONObject used = null;
+            boolean usedPager = false;
+            int tries = Math.min(3, order.size());
+            for (int i = 0; i < tries; i++) {
+                ScrollCandidate cand = order.get(i);
+                boolean okAction = false;
+                try { okAction = cand.node.performAction(primaryAction); } catch (Exception ignored) { }
+                if (!okAction) {
+                    try { okAction = cand.node.performAction(fallbackAction); } catch (Exception ignored) { }
+                }
+                if (okAction) {
+                    scrolled = true;
+                    used = scrollNode(cand.node);
+                    usedPager = isPager(cand.node);
+                    break;
+                }
             }
+            if (used == null) {
+                used = scrollNode(order.get(0).node);
+                usedPager = isPager(order.get(0).node);
+            }
+            JSONObject out = new JSONObject();
+            out.put("scrolled", scrolled);
+            out.put("dir", dir.isEmpty() ? "down" : dir);
+            out.put("node", used);
+            out.put("pager", usedPager);
+            return out;
+        } finally {
+            for (ScrollCandidate c : candidates) c.node.recycle();
+            r.recycle();
         }
-        if (used == null) {
-            used = scrollNode(order.get(0).node);
-            usedPager = isPager(order.get(0).node);
-        }
-        for (ScrollCandidate c : candidates) c.node.recycle();
-        JSONObject out = new JSONObject();
-        out.put("scrolled", scrolled);
-        out.put("node", used);
-        out.put("pager", usedPager);
-        return out;
     }
 
     public static JSONObject tap(JSONObject args) throws Exception {
@@ -764,27 +849,37 @@ public class Navigator {
     public static JSONObject type(JSONObject args) throws Exception {
         TvAccessibilityService s = svc();
         AccessibilityNodeInfo r = root(s);
-        String text = args.optString("text", "");
         AccessibilityNodeInfo field = null;
-        AccessibilityNodeInfo focus = focusedNode(r);
-        if (focus != null) {
-            if (focus.isEditable()) {
-                field = focus;
-            } else {
-                focus.recycle();
+        try {
+            String text = args.optString("text", "");
+            boolean submit = args.optBoolean("submit", false);
+            AccessibilityNodeInfo focus = focusedNode(r);
+            if (focus != null) {
+                if (focus.isEditable()) {
+                    field = focus;
+                } else {
+                    focus.recycle();
+                }
             }
+            if (field == null) field = firstEditable(r);
+            if (field == null) throw new NavError("field_not_found");
+            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            Bundle b = new Bundle();
+            b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
+            boolean set = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
+            boolean submitted = false;
+            if (submit && set && android.os.Build.VERSION.SDK_INT >= 30) {
+                submitted = field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId());
+            }
+            JSONObject out = new JSONObject();
+            out.put("typed", set);
+            if (submit) out.put("submitted", submitted);
+            out.put("field", identity(field));
+            return out;
+        } finally {
+            if (field != null) field.recycle();
+            r.recycle();
         }
-        if (field == null) field = firstEditable(r);
-        if (field == null) throw new NavError("field_not_found");
-        field.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-        Bundle b = new Bundle();
-        b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text);
-        boolean set = field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b);
-        JSONObject out = new JSONObject();
-        out.put("typed", set);
-        out.put("field", identity(field));
-        field.recycle();
-        return out;
     }
 
     private static AccessibilityNodeInfo firstEditable(AccessibilityNodeInfo n) {

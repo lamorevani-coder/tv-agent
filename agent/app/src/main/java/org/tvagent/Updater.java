@@ -65,6 +65,7 @@ public class Updater {
 
     public static final String UPDATE_CHANNEL = "tvagent_updates";
     private static final int UPDATE_NOTIFICATION_ID = 2;
+    private static final long MAX_APK_BYTES = 64L * 1024 * 1024;
 
     private final Context ctx;
     private final OkHttpClient client;
@@ -74,7 +75,7 @@ public class Updater {
 
     public Updater(Context ctx, OkHttpClient client, Prefs prefs, Listener listener) {
         this.ctx = ctx;
-        this.client = client;
+        this.client = client.newBuilder().followRedirects(false).followSslRedirects(false).build();
         this.prefs = prefs;
         this.listener = listener;
         sweepPending(ctx);
@@ -109,6 +110,10 @@ public class Updater {
     public JSONObject checkNow(String source) {
         JSONObject result = new JSONObject();
         try { result.put("installed_version_code", BuildConfig.VERSION_CODE); } catch (Exception ignored) {}
+        if (prefs.token == null || prefs.token.trim().isEmpty()) {
+            try { result.put("checked", false); result.put("reason", "not_paired"); } catch (Exception ignored) {}
+            return result;
+        }
         if (checking) {
             try { result.put("checked", false); result.put("reason", "check_in_progress"); } catch (Exception ignored) {}
             return result;
@@ -158,8 +163,28 @@ public class Updater {
                     && out.exists() && out.length() > 0;
             if (!havePending) {
                 String apkUrl = manifest.optString("apk_url", "/agent/app.apk");
-                if (!apkUrl.startsWith("http://") && !apkUrl.startsWith("https://")) apkUrl = base + apkUrl;
+                if (!apkUrl.startsWith("http://") && !apkUrl.startsWith("https://")) {
+                    if (!apkUrl.startsWith("/")) apkUrl = "/" + apkUrl;
+                    apkUrl = base + apkUrl;
+                } else {
+                    // Never send X-Device-Token to a different origin than the configured relay.
+                    Uri baseUri = Uri.parse(base);
+                    Uri targetUri = Uri.parse(apkUrl);
+                    String bs = baseUri.getScheme() == null ? "" : baseUri.getScheme();
+                    String bh = baseUri.getHost() == null ? "" : baseUri.getHost();
+                    int bp = baseUri.getPort();
+                    String ts = targetUri.getScheme() == null ? "" : targetUri.getScheme();
+                    String th = targetUri.getHost() == null ? "" : targetUri.getHost();
+                    int tp = targetUri.getPort();
+                    if (!bs.equalsIgnoreCase(ts) || !bh.equalsIgnoreCase(th) || bp != tp) {
+                        return fail(result, source, "apk_url_origin_mismatch", remote);
+                    }
+                }
                 long expectedSize = manifest.optLong("size", -1);
+                if (expectedSize > MAX_APK_BYTES) {
+                    return fail(result, source, "apk_too_large", remote);
+                }
+                File tmp = new File(ctx.getCacheDir(), UpdateProvider.APK_NAME + ".tmp");
                 MessageDigest md = MessageDigest.getInstance("SHA-256");
                 long total = 0;
                 Request dreq = new Request.Builder().url(apkUrl)
@@ -169,24 +194,34 @@ public class Updater {
                         return fail(result, source, "download_http_" + resp.code(), remote);
                     }
                     try (InputStream in = resp.body().byteStream();
-                         FileOutputStream fos = new FileOutputStream(out)) {
+                         FileOutputStream fos = new FileOutputStream(tmp)) {
                         byte[] buf = new byte[16384];
                         int n;
                         while ((n = in.read(buf)) != -1) {
+                            total += n;
+                            if (total > MAX_APK_BYTES) {
+                                tmp.delete();
+                                return fail(result, source, "apk_too_large", remote);
+                            }
                             fos.write(buf, 0, n);
                             md.update(buf, 0, n);
-                            total += n;
                         }
+                        fos.flush();
+                        fos.getFD().sync();
                     }
                 }
                 if (expectedSize >= 0 && total != expectedSize) {
-                    out.delete();
+                    tmp.delete();
                     return fail(result, source, "size_mismatch", remote);
                 }
                 String hex = toHex(md.digest());
                 if (!hex.equalsIgnoreCase(remoteSha)) {
-                    out.delete();
+                    tmp.delete();
                     return fail(result, source, "sha256_mismatch", remote);
+                }
+                if (!tmp.renameTo(out)) {
+                    tmp.delete();
+                    return fail(result, source, "rename_failed", remote);
                 }
                 Prefs.savePendingUpdate(ctx, remote, remoteName, out.getAbsolutePath(), remoteSha);
             }
@@ -233,7 +268,9 @@ public class Updater {
     private boolean raisePending(String source) {
         int code = Prefs.pendingUpdateCode(ctx);
         String name = Prefs.pendingUpdateName(ctx);
-        if (MainActivity.inForeground && launchInstaller(ctx)) {
+        MainActivity live = MainActivity.liveInstance.get();
+        if (MainActivity.inForeground && live != null && !live.isFinishing() && !live.isDestroyed()
+                && launchInstaller(live)) {
             try {
                 JSONObject ev = new JSONObject();
                 ev.put("version_code", code);

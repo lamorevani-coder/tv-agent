@@ -32,8 +32,17 @@ public class TvAccessibilityService extends AccessibilityService {
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event != null && event.getPackageName() != null
                 && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            foregroundPackage = event.getPackageName().toString();
-            ModuleRegistry.dispatchWindowForeground(foregroundPackage);
+            String pkg = event.getPackageName().toString();
+            CharSequence cls = event.getClassName();
+            String clsName = cls != null ? cls.toString() : "";
+            // Keep foregroundPackage free of transient Toast/IME overlays
+            // (agy hardening, merged manually onto 0.3.6); modules still
+            // hear about every foreground window.
+            if (!"android.widget.Toast".equals(clsName)
+                    && !"android.inputmethodservice.SoftInputWindow".equals(clsName)) {
+                foregroundPackage = pkg;
+            }
+            ModuleRegistry.dispatchWindowForeground(pkg);
         }
     }
     /** Physical key events (config: canRequestFilterKeyEvents) are
@@ -45,10 +54,19 @@ public class TvAccessibilityService extends AccessibilityService {
     }
     @Override public void onInterrupt() { }
     @Override public boolean onUnbind(android.content.Intent intent) {
-        if (instance == this) instance = null;
+        if (instance == this) {
+            instance = null;
+            connectedAtMs = 0;
+        }
         return super.onUnbind(intent);
     }
-    @Override public void onDestroy() { if (instance == this) instance = null; super.onDestroy(); }
+    @Override public void onDestroy() {
+        if (instance == this) {
+            instance = null;
+            connectedAtMs = 0;
+        }
+        super.onDestroy();
+    }
 
     public boolean globalAction(int action) { return performGlobalAction(action); }
 }

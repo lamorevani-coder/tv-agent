@@ -40,6 +40,7 @@ final class WinterGallery {
     private volatile int generation;
     private boolean active, focus, loading, preview, closed;
     private BitmapDrawable current;
+    private Runnable clearFade;
     private AlertDialog download;
     private final Runnable next = this::advance;
     private void advance() {
@@ -84,6 +85,7 @@ final class WinterGallery {
 
     private void schedule() {
         photo.removeCallbacks(next);
+        if (clearFade != null) photo.removeCallbacks(clearFade);
         if (rotating()) photo.postDelayed(next,minutes*60_000L);
     }
 
@@ -108,8 +110,18 @@ final class WinterGallery {
             if (request!=generation) return;
             Bitmap loaded=null;
             try {
-                loaded=scene==0 ? BitmapFactory.decodeResource(host.getResources(),R.drawable.winter_lake)
-                        : BitmapFactory.decodeFile(set.file(scene).getPath());
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                if (scene==0) BitmapFactory.decodeResource(host.getResources(),R.drawable.winter_lake,bounds);
+                else BitmapFactory.decodeFile(set.file(scene).getPath(),bounds);
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                int targetW = Math.max(960, host.getResources().getDisplayMetrics().widthPixels);
+                int sample = 1;
+                while (bounds.outWidth > 0 && bounds.outWidth / (sample * 2) >= targetW) sample *= 2;
+                opts.inSampleSize = sample;
+                loaded=scene==0 ? BitmapFactory.decodeResource(host.getResources(),R.drawable.winter_lake,opts)
+                        : BitmapFactory.decodeFile(set.file(scene).getPath(),opts);
             } catch (RuntimeException | OutOfMemoryError unavailable) { /* retain a usable background */ }
             final Bitmap image=loaded;
             host.runOnUiThread(() -> {
@@ -131,9 +143,11 @@ final class WinterGallery {
                     TransitionDrawable fade=new TransitionDrawable(new Drawable[]{current,target});
                     photo.setImageDrawable(fade);
                     fade.startTransition(preview ? 200 : 900);
-                    photo.postDelayed(() -> {
+                    if (clearFade != null) photo.removeCallbacks(clearFade);
+                    clearFade = () -> {
                         if (photo.getDrawable()==fade && !closed) photo.setImageDrawable(target);
-                    },preview ? 230 : 940);
+                    };
+                    photo.postDelayed(clearFade,preview ? 230 : 940);
                 } else photo.setImageDrawable(target);
                 displayed=scene;
                 current=target;
@@ -270,6 +284,7 @@ final class WinterGallery {
         closed=true;
         generation++;
         photo.removeCallbacks(next);
+        if (clearFade != null) photo.removeCallbacks(clearFade);
         worker.shutdownNow();
         network.shutdownNow();
         photo.setImageDrawable(null);

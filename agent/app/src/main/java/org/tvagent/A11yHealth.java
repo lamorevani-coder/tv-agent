@@ -217,6 +217,7 @@ public final class A11yHealth {
             long started = Prefs.a11yWatchStartedAt(ctx);
             if (started > 0) o.put("started_at", started);
             o.put("repair_settings_opened", A11yRepair.opened(ctx, started));
+            o.put("auto_opened_for_code", Prefs.a11yAutoOpenedForCode(ctx));
             long timeout = Prefs.a11yWatchTimeoutAt(ctx);
             if (timeout > 0) {
                 o.put("timeout_at", timeout);

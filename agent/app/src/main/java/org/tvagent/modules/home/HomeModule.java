@@ -114,7 +114,11 @@ public class HomeModule implements TvModule {
             filter.addAction(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_SCREEN_ON);
             filter.addAction(Intent.ACTION_USER_PRESENT);
-            ctx.registerReceiver(dialogReceiver, filter);
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                ctx.registerReceiver(dialogReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                ctx.registerReceiver(dialogReceiver, filter);
+            }
             dialogRegistered = true;
             prefs().edit().putInt(KEY_DIALOG_REG, 1).apply();
         } catch (Exception e) {
@@ -215,6 +219,7 @@ public class HomeModule implements TvModule {
                 recovery.describe(r);
                 r.put("local_pins", prefs().contains("local_pins"));
                 r.put("has_layout", layoutJson() != null);
+                r.put("homekey_broadcast_supported", Build.VERSION.SDK_INT < Build.VERSION_CODES.S);
                 return r;
             }
             case "home.request_role": {

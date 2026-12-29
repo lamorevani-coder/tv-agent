@@ -67,7 +67,10 @@ final class HomeApps {
         if (hit != null) return hit;
         Art result;
         try {
-            Drawable d = pm.getApplicationIcon(id).mutate();
+            Drawable d = null;
+            try { d = pm.getApplicationBanner(id); } catch (Exception ignored) { }
+            if (d == null) d = pm.getApplicationIcon(id);
+            d = d.mutate();
             Bitmap b = Bitmap.createBitmap(128,128, Bitmap.Config.ARGB_8888);
             int w = Math.max(1, d.getIntrinsicWidth()), h = Math.max(1, d.getIntrinsicHeight());
             float scale = 64f / Math.max(w, h);

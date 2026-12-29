@@ -71,6 +71,49 @@ public final class Prefs {
             .apply();
     }
 
+    // ---- capsule key pair + replay window (0.3.5) ----
+    // Dedicated X25519 pair for encrypted capsules (CapsuleKeys).
+    // The private key lives only here, in the app's private
+    // SharedPreferences; it is never sent anywhere. Recent nonces are
+    // the anti-replay window, stored as a JSON array string.
+    private static final String K_CAPSULE_PRIV   = "capsule_priv_key";
+    private static final String K_CAPSULE_PUB    = "capsule_pub_key";
+    private static final String K_CAPSULE_NONCES = "capsule_recent_nonces";
+
+    public static void saveCapsuleKey(Context ctx, String privB64, String pubB64) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(K_CAPSULE_PRIV, privB64 == null ? "" : privB64)
+            .putString(K_CAPSULE_PUB, pubB64 == null ? "" : pubB64)
+            .apply();
+    }
+
+    public static String capsulePrivKey(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_CAPSULE_PRIV, "");
+    }
+
+    public static String capsulePubKey(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getString(K_CAPSULE_PUB, "");
+    }
+
+    public static java.util.List<String> capsuleRecentNonces(Context ctx) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        String raw = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+                .getString(K_CAPSULE_NONCES, "");
+        if (raw == null || raw.isEmpty()) return out;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) out.add(arr.optString(i));
+        } catch (Exception ignored) { /* a corrupt window restarts empty */ }
+        return out;
+    }
+
+    public static void saveCapsuleRecentNonces(Context ctx, java.util.List<String> nonces) {
+        org.json.JSONArray arr = new org.json.JSONArray();
+        if (nonces != null) for (String n : nonces) arr.put(n);
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putString(K_CAPSULE_NONCES, arr.toString()).apply();
+    }
+
     // ---- accessibility post-update watch (0.2.25) ----
     // Baseline health snapshot taken when the installer is raised,
     // plus the watch's progress, so the NEW build can measure and
@@ -84,6 +127,7 @@ public final class Prefs {
     private static final String K_A11Y_LAST     = "a11y_watch_last";
     private static final String K_A11Y_STATUS   = "a11y_watch_status";
     private static final String K_A11Y_FINISHED = "a11y_watch_finished_at";
+    private static final String K_A11Y_AUTO     = "a11y_auto_opened_for_code";
 
     public static void saveA11yWatch(Context ctx, String preJson, int forCode, long armedAt) {
         ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
@@ -150,5 +194,16 @@ public final class Prefs {
 
     public static long a11yWatchFinishedAt(Context ctx) {
         return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getLong(K_A11Y_FINISHED, 0);
+    }
+
+    // ---- settings auto-open (0.3.6): once per build, see A11yAutoOpen ----
+
+    public static int a11yAutoOpenedForCode(Context ctx) {
+        return ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).getInt(K_A11Y_AUTO, 0);
+    }
+
+    public static void markA11yAutoOpened(Context ctx, int forCode) {
+        ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit()
+            .putInt(K_A11Y_AUTO, forCode).apply();
     }
 }

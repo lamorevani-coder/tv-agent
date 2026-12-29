@@ -1,7 +1,11 @@
 package org.tvagent;
 
 import android.app.Activity;
+import android.content.Context;
 import android.content.Intent;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -10,6 +14,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.MediaController;
+import android.widget.ProgressBar;
 import android.widget.VideoView;
 
 import org.json.JSONObject;
@@ -40,7 +45,17 @@ public class PlayerActivity extends Activity {
     public static volatile PlayerActivity instance;
 
     private VideoView video;
+    private ProgressBar spinner;
+    private AudioManager audioManager;
+    private AudioFocusRequest focusRequest;
     private String currentUrl = "";
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
+        if (video == null) return;
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            try { if (video.isPlaying()) video.pause(); } catch (IllegalStateException ignored) { }
+        }
+    };
 
     /** Playback status of the built-in player, for the media.status command.
      *  Reports only this player's own state; third-party players are read
@@ -49,12 +64,18 @@ public class PlayerActivity extends Activity {
         JSONObject st = new JSONObject();
         try {
             PlayerActivity p = instance;
-            boolean active = p != null && p.video != null;
+            boolean active = p != null && p.video != null && !p.isFinishing();
             st.put("active", active);
             if (active) {
-                st.put("playing", p.video.isPlaying());
-                st.put("position_ms", p.video.getCurrentPosition());
-                st.put("duration_ms", p.video.getDuration());
+                try {
+                    st.put("playing", p.video.isPlaying());
+                    st.put("position_ms", p.video.getCurrentPosition());
+                    st.put("duration_ms", p.video.getDuration());
+                } catch (IllegalStateException notPrepared) {
+                    st.put("playing", false);
+                    st.put("position_ms", 0);
+                    st.put("duration_ms", -1);
+                }
                 st.put("url", schemeHost(p.currentUrl));
             }
         } catch (Exception ignored) { }
@@ -78,7 +99,14 @@ public class PlayerActivity extends Activity {
                 FrameLayout.LayoutParams.MATCH_PARENT);
         lp.gravity = Gravity.CENTER;
         root.addView(video, lp);
+        spinner = new ProgressBar(this);
+        FrameLayout.LayoutParams sp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        sp.gravity = Gravity.CENTER;
+        root.addView(spinner, sp);
         setContentView(root);
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         if (ModuleCatalog.playerControls(this)) {
             MediaController controls = new MediaController(this);
             controls.setAnchorView(video);
@@ -93,6 +121,8 @@ public class PlayerActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
 
         video.setOnPreparedListener(mp -> {
+            if (spinner != null) spinner.setVisibility(View.GONE);
+            requestFocus();
             video.start();
             try {
                 JSONObject d = new JSONObject();
@@ -101,6 +131,7 @@ public class PlayerActivity extends Activity {
             } catch (Exception ignored) { }
         });
         video.setOnErrorListener((mp, what, extra) -> {
+            if (spinner != null) spinner.setVisibility(View.GONE);
             try {
                 JSONObject d = new JSONObject();
                 d.put("what", what);
@@ -125,6 +156,11 @@ public class PlayerActivity extends Activity {
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (!currentUrl.isEmpty()) {
+            try {
+                emit("media_stopped", new JSONObject().put("reason", "replaced"));
+            } catch (Exception ignored) { }
+        }
         play(intent);
     }
 
@@ -133,8 +169,39 @@ public class PlayerActivity extends Activity {
         String url = intent != null ? intent.getStringExtra("url") : null;
         if (url == null || url.isEmpty()) { finish(); return; }
         currentUrl = url;
+        if (spinner != null) spinner.setVisibility(View.VISIBLE);
+        requestFocus();
         video.setVideoURI(Uri.parse(url));
         video.start();
+    }
+
+    private void requestFocus() {
+        if (audioManager == null) return;
+        if (focusRequest == null) {
+            focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build())
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build();
+        }
+        audioManager.requestAudioFocus(focusRequest);
+    }
+
+    private void abandonFocus() {
+        if (audioManager != null && focusRequest != null) {
+            audioManager.abandonAudioFocusRequest(focusRequest);
+        }
+    }
+
+    @Override protected void onStop() {
+        if (!isFinishing()) {
+            try {
+                emit("media_stopped", new JSONObject().put("reason", "background"));
+            } catch (Exception ignored) { }
+            finish();
+        }
+        super.onStop();
     }
 
     /** Back leaves the player (standard behaviour); the relay is told. */
@@ -163,6 +230,7 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (instance == this) instance = null;
+        abandonFocus();
         try { if (video != null) video.stopPlayback(); } catch (Exception ignored) { }
         super.onDestroy();
     }

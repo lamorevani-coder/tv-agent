@@ -15,10 +15,15 @@ import java.util.Set;
 
 /** Accessibility reports a package, not the resolved HOME activity. Settings
  * can register a temporary FallbackHome in the same package as every panel. */
-final class SystemHomes {
+public final class SystemHomes {
     final Set<String> settings = new HashSet<>();
     final Set<String> launchers = new HashSet<>();
     final List<ComponentName> components = new ArrayList<>();
+
+    public static boolean isSettingsPackage(Context context, String pkg) {
+        if (pkg == null) return false;
+        return new SystemHomes(context).settings.contains(pkg);
+    }
 
     SystemHomes(Context context) {
         // A vendor shortcut can forward to a different package. Keep both

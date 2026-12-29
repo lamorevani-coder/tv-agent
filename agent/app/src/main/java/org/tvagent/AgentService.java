@@ -7,13 +7,17 @@ import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.display.DisplayManager;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.view.Display;
 import android.view.KeyEvent;
 
 import org.json.JSONArray;
@@ -21,6 +25,11 @@ import org.json.JSONObject;
 import org.tvagent.modules.ModuleRegistry;
 import org.tvagent.modules.ModuleCatalog;
 
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -36,10 +45,18 @@ public class AgentService extends Service {
     private static final String CHANNEL = "tvagent";
 
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final ExecutorService navExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "nav-cmd"); t.setDaemon(true); return t;
+    });
+    private final ExecutorService ioExec = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "agent-io"); t.setDaemon(true); return t;
+    });
+    private final Runnable reconnectTask = this::connect;
     private OkHttpClient client;
     private volatile WebSocket ws;
-    private long backoffMs = 1000;
-    private boolean stopped = false;
+    private volatile long backoffMs = 1000;
+    private volatile boolean stopped = false;
+    private ConnectivityManager.NetworkCallback networkCallback;
     private Prefs prefs;
     private Updater updater;
     /** The live updater of the running service, so MainActivity's
@@ -63,7 +80,27 @@ public class AgentService extends Service {
         A11yHealth.maybeStartWatch(getApplicationContext());
         client = new OkHttpClient.Builder().pingInterval(30, TimeUnit.SECONDS).build();
         startForeground(1, notification("connecting"));
+        registerNetworkCallback();
         connect();
+    }
+
+    private void registerNetworkCallback() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) {
+                if (stopped) return;
+                main.post(() -> {
+                    if (!stopped && ws == null) {
+                        backoffMs = 1000;
+                        main.removeCallbacks(reconnectTask);
+                        connect();
+                    }
+                });
+            }
+        };
+        try { cm.registerDefaultNetworkCallback(networkCallback); }
+        catch (RuntimeException ignored) { networkCallback = null; }
     }
 
     private Notification notification(String text) {
@@ -91,9 +128,9 @@ public class AgentService extends Service {
 
     private void triggerUpdateCheck(String source) {
         if (updater == null) return;
-        new Thread(() -> {
+        ioExec.execute(() -> {
             try { updater.checkNow(source); } catch (Exception ignored) { }
-        }, "update-check").start();
+        });
     }
 
     /** Periodic self-update check: on connect, then every ~6 hours. */
@@ -112,13 +149,24 @@ public class AgentService extends Service {
 
     private void connect() {
         if (stopped) return;
+        main.removeCallbacks(reconnectTask);
         prefs = Prefs.load(this);
+        if (prefs.token == null || prefs.token.trim().isEmpty()) {
+            status = "unpaired (waiting for token)";
+            return;
+        }
         updater = new Updater(getApplicationContext(), client, prefs, this::sendEvent);
         updaterInstance = updater;
+        WebSocket prev = ws;
+        if (prev != null) {
+            ws = null;
+            try { prev.close(1000, "reconnecting"); } catch (Exception ignored) { }
+        }
         status = "connecting to " + prefs.relayUrl;
         Request req = new Request.Builder().url(prefs.relayUrl).build();
         ws = client.newWebSocket(req, new WebSocketListener() {
             @Override public void onOpen(WebSocket webSocket, Response response) {
+                if (stopped || webSocket != ws) return;
                 backoffMs = 1000;
                 try {
                     JSONObject hello = new JSONObject();
@@ -132,16 +180,20 @@ public class AgentService extends Service {
                     webSocket.send(hello.toString());
                     status = "hello sent, waiting for relay";
                 } catch (Exception e) { status = "hello error: " + e.getMessage(); }
-                heartbeat();
+                main.post(() -> { if (!stopped && webSocket == ws) heartbeat(); });
             }
             @Override public void onMessage(WebSocket webSocket, String text) {
-                if (!stopped && webSocket == ws) handle(text);
+                if (!stopped && webSocket == ws) handle(webSocket, text);
             }
             @Override public void onFailure(WebSocket webSocket, Throwable t, Response r) {
+                if (stopped || webSocket != ws) return;
+                ws = null;
                 status = "disconnected: " + t.getMessage();
                 scheduleReconnect();
             }
             @Override public void onClosed(WebSocket webSocket, int code, String reason) {
+                if (stopped || webSocket != ws) return;
+                ws = null;
                 status = "closed: " + reason;
                 scheduleReconnect();
             }
@@ -154,29 +206,57 @@ public class AgentService extends Service {
      *  The client APK is a frozen bootstrap and is never silently replaced —
      *  Android cannot reinstall an APK without the owner anyway.
      *  Flow: download -> verify sha256 -> store as current payload data. */
+    private static final int MAX_PAYLOAD_BYTES = 1024 * 1024;
+
     private void applyPayload(JSONObject payload) {
         final String version = payload.optString("version", "");
         final String url = payload.optString("url", "");
         final String sha = payload.optString("sha256", "");
         if (version.isEmpty() || url.isEmpty() || sha.isEmpty()) return;
         if (version.equals(payloadVersion)) return;
-        new Thread(() -> {
+        String base = Updater.httpBase(prefs.relayUrl);
+        Uri baseUri = Uri.parse(base);
+        Uri targetUri = Uri.parse(url);
+        String targetScheme = targetUri.getScheme() == null ? "" : targetUri.getScheme();
+        if (!"https".equalsIgnoreCase(targetScheme)
+                && !(baseUri.getScheme() != null && baseUri.getScheme().equalsIgnoreCase(targetScheme)
+                     && baseUri.getHost() != null && baseUri.getHost().equalsIgnoreCase(targetUri.getHost()))) {
+            status = "payload url rejected";
+            return;
+        }
+        OkHttpClient safeClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build();
+        ioExec.execute(() -> {
             try {
                 okhttp3.Request req = new okhttp3.Request.Builder().url(url).build();
-                try (Response resp = client.newCall(req).execute()) {
+                try (Response resp = safeClient.newCall(req).execute()) {
                     if (!resp.isSuccessful() || resp.body() == null) { status = "payload download failed"; return; }
-                    byte[] data = resp.body().bytes();
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                    try (InputStream in = resp.body().byteStream()) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            if (bos.size() + n > MAX_PAYLOAD_BYTES) { status = "payload too large — rejected"; return; }
+                            bos.write(buf, 0, n);
+                        }
+                    }
+                    byte[] data = bos.toByteArray();
                     java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
                     StringBuilder hex = new StringBuilder();
                     for (byte b : md.digest(data)) hex.append(String.format("%02x", b));
                     if (!hex.toString().equalsIgnoreCase(sha)) { status = "payload sha256 mismatch — rejected"; return; }
-                    java.io.File f = new java.io.File(getFilesDir(), "payload.json");
-                    try (java.io.FileOutputStream out = new java.io.FileOutputStream(f)) { out.write(data); }
+                    File tmp = new File(getFilesDir(), "payload.json.tmp");
+                    File f = new File(getFilesDir(), "payload.json");
+                    try (FileOutputStream out = new FileOutputStream(tmp)) {
+                        out.write(data);
+                        out.flush();
+                        out.getFD().sync();
+                    }
+                    if (!tmp.renameTo(f)) { status = "payload write failed"; return; }
                     payloadVersion = version;
                     status = "connected; payload applied: " + version;
                 }
             } catch (Exception e) { status = "payload error: " + e.getMessage(); }
-        }, "payload-fetch").start();
+        });
     }
 
     /** Re-check eligibility when the owner opens Modules after installing an app. */
@@ -214,14 +294,16 @@ public class AgentService extends Service {
 
     private void scheduleReconnect() {
         main.removeCallbacks(ping);
+        main.removeCallbacks(reconnectTask);
+        if (stopped) return;
         long delay = backoffMs;
         backoffMs = Math.min(backoffMs * 2, 60000);
-        main.postDelayed(this::connect, delay);
+        main.postDelayed(reconnectTask, delay);
     }
 
     // ---------- command handling ----------
 
-    private void handle(String text) {
+    private void handle(WebSocket origin, String text) {
         try {
             JSONObject msg = new JSONObject(text);
             String type = msg.optString("type", "");
@@ -244,9 +326,7 @@ public class AgentService extends Service {
             JSONObject parsedArgs = msg.optJSONObject("args");
             final JSONObject args = parsedArgs != null ? parsedArgs : new JSONObject();
             if ("update.check".equals(action)) {
-                // Server-triggered self-update check: blocking network work
-                // runs on its own thread; the reply follows when done.
-                new Thread(() -> {
+                ioExec.execute(() -> {
                     JSONObject reply = new JSONObject();
                     try {
                         reply.put("id", id);
@@ -258,23 +338,33 @@ public class AgentService extends Service {
                         try { reply.put("ok", false); reply.put("error", "agent_error: " + e.getMessage()); }
                         catch (Exception ignored) { }
                     }
-                    if (ws != null) ws.send(reply.toString());
-                }, "update-check-cmd").start();
+                    if (!stopped && origin == ws) origin.send(reply.toString());
+                });
+                return;
+            }
+            if ("capsule.deliver".equals(action)) {
+                // Encrypted capsule (0.3.5): decryption and validation
+                // are CPU work and type_text rides the nav machinery,
+                // so capsules run on their own thread like nav.*.
+                new Thread(() -> {
+                    JSONObject reply = executeCapsule(id, args);
+                    if (!stopped && origin == ws) origin.send(reply.toString());
+                }, "capsule-cmd").start();
                 return;
             }
             if (action.startsWith("nav.") || action.startsWith("ui.")) {
-                // Navigation (v0.2.6) runs on its own thread: gestures
-                // wait for their result callbacks, and tree walks can be
-                // long — neither may block the main looper.
-                new Thread(() -> {
+                // Serialized single-thread queue prevents concurrent
+                // tree walks / gestures racing (agy hardening, merged
+                // manually onto 0.3.6); neither may block the main looper.
+                navExec.execute(() -> {
                     JSONObject reply = executeNav(id, action, args);
-                    if (ws != null) ws.send(reply.toString());
-                }, "nav-cmd").start();
+                    if (!stopped && origin == ws) origin.send(reply.toString());
+                });
                 return;
             }
             main.post(() -> {
                 JSONObject reply = execute(id, action, args);
-                if (ws != null) ws.send(reply.toString());
+                if (!stopped && origin == ws) origin.send(reply.toString());
             });
         } catch (Exception ignored) { }
     }
@@ -338,16 +428,33 @@ public class AgentService extends Service {
                 case "key.back": return globalAction(r, AccessibilityService.GLOBAL_ACTION_BACK, "back");
                 case "screen.off": {
                     if (Build.VERSION.SDK_INT < 28) return err(r, "unsupported_on_device");
-                    return globalAction(r, AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN, "lock_screen");
+                    TvAccessibilityService svc = TvAccessibilityService.instance;
+                    if (svc == null) return err(r, "accessibility_not_enabled");
+                    boolean issued = svc.globalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN);
+                    if (!issued) return err(r, "unsupported_on_device");
+                    PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    boolean stillOn = pm != null && pm.isInteractive();
+                    return ok(r, new JSONObject().put("requested", true).put("screen_on", stillOn));
                 }
                 case "media.play_pause": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, action);
                 case "media.next": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_NEXT, action);
                 case "media.prev": return mediaKey(r, KeyEvent.KEYCODE_MEDIA_PREVIOUS, action);
                 case "device.state": {
                     PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                    boolean interactive = pm != null && pm.isInteractive();
+                    int displayState = Display.STATE_UNKNOWN;
+                    DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+                    if (dm != null) {
+                        Display disp = dm.getDisplay(Display.DEFAULT_DISPLAY);
+                        if (disp != null) displayState = disp.getState();
+                    }
                     JSONObject st = new JSONObject();
-                    st.put("screen_on", pm != null && pm.isInteractive());
+                    st.put("screen_on", interactive);
+                    st.put("interactive", interactive);
+                    st.put("display_state", displayState);
                     st.put("volume", am.getStreamVolume(AudioManager.STREAM_MUSIC));
+                    st.put("volume_max", am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
+                    st.put("volume_fixed", am.isVolumeFixed());
                     st.put("muted", am.isStreamMute(AudioManager.STREAM_MUSIC));
                     st.put("foreground", TvAccessibilityService.foregroundPackage);
                     st.put("payload_version", payloadVersion);
@@ -394,6 +501,60 @@ public class AgentService extends Service {
         }
     }
 
+    /** Encrypted capsule delivery (0.3.5). The blob is opened and
+     *  validated by org.tvagent.capsule.Capsule (authentication, time
+     *  window, nonce replay, kind whitelist, payload shape). Any
+     *  capsule-level failure answers {ok:false, error:"capsule_<reason>"}
+     *  and NOTHING is executed. Only after every check passes is the
+     *  inner command gated on the live capabilities_state and run
+     *  through the existing primitives; the reply is the primitive's
+     *  own reply. */
+    private JSONObject executeCapsule(String id, JSONObject args) {
+        JSONObject r = new JSONObject();
+        try {
+            r.put("id", id);
+            String blob = args.optString("blob", "");
+            if (blob.isEmpty()) return err(r, "capsule_malformed");
+            org.tvagent.capsule.Capsule.Opened opened;
+            try {
+                opened = org.tvagent.capsule.Capsule.open(blob,
+                        CapsuleKeys.privateKey(this),
+                        System.currentTimeMillis(),
+                        CapsuleKeys.nonceStore(this));
+            } catch (org.tvagent.capsule.Capsule.CapsuleException e) {
+                return err(r, "capsule_" + e.reason);
+            }
+            JSONObject state = Capabilities.capabilitiesState(this, A11yHealth.snapshot(this));
+            JSONObject payload = new JSONObject(opened.payloadJson);
+            switch (opened.kind) {
+                case "play": {
+                    if (!"available".equals(state.optString("media"))) {
+                        return err(r, "capsule_capability_unavailable");
+                    }
+                    return execute(id, "media.play", payload);
+                }
+                case "youtube_search":
+                    return execute(id, "app.youtube_search", payload);
+                case "type_text": {
+                    String nav = state.optString("navigation");
+                    String a11y = state.optString("accessibility");
+                    if (!"available".equals(nav) || !"available".equals(a11y)) {
+                        return err(r, "capsule_capability_unavailable");
+                    }
+                    return executeNav(id, "ui.type", payload);
+                }
+                case "launch":
+                    return execute(id, "app.launch", payload);
+                default:
+                    return err(r, "capsule_kind_not_allowed");
+            }
+        } catch (Exception e) {
+            try { r.put("ok", false); r.put("error", "capsule_error: " + e.getMessage()); }
+            catch (Exception ignored) { }
+            return r;
+        }
+    }
+
     /** Navigation inside other apps (v0.2.6), delegated to Navigator.
      *  Runs on the nav-cmd thread (see handle()). All of these require
      *  the accessibility service — without it Navigator answers the
@@ -412,13 +573,12 @@ public class AgentService extends Service {
                 case "nav.tap": return ok(r, Navigator.tap(args));
                 case "ui.type": return ok(r, Navigator.type(args));
                 case "ui.click": return ok(r, Navigator.click(args));
+                case "ui.long_click": return ok(r, Navigator.longClick(args));
                 case "ui.scroll": return ok(r, Navigator.scroll(args));
                 case "ui.shot": {
-                    // Screenshot (v0.2.9): capture on this nav thread,
-                    // then upload the JPEG bytes to the relay, which
-                    // stores them as the device's last shot for the
-                    // operator to fetch over the HTTP API.
-                    Navigator.Shot shot = Navigator.capture();
+                    // Screenshot (v0.2.9+): downscaled to max_width (default 1280)
+                    // to avoid 33 MB 4K ARGB copies on low-RAM Android TVs.
+                    Navigator.Shot shot = Navigator.capture(args);
                     if (prefs == null || client == null) return err(r, "agent_error: not_connected");
                     String shotUrl = Updater.httpBase(prefs.relayUrl) + "/agent/shot";
                     okhttp3.RequestBody body = okhttp3.RequestBody.create(
@@ -465,10 +625,6 @@ public class AgentService extends Service {
         long now = android.os.SystemClock.uptimeMillis();
         am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0));
         am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keycode, 0));
-        // Also broadcast for apps that listen to ACTION_MEDIA_BUTTON:
-        Intent i = new Intent(Intent.ACTION_MEDIA_BUTTON);
-        i.putExtra(Intent.EXTRA_KEY_EVENT, new KeyEvent(KeyEvent.ACTION_DOWN, keycode));
-        sendOrderedBroadcast(i, null);
         return ok(r, new JSONObject().put("media", name));
     }
 
@@ -483,8 +639,17 @@ public class AgentService extends Service {
     @Override public void onDestroy() {
         if (instance == this) instance = null;
         stopped = true;
-        main.removeCallbacks(ping);
-        if (ws != null) ws.close(1000, "service stopped");
+        main.removeCallbacksAndMessages(null);
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm != null && networkCallback != null) {
+            try { cm.unregisterNetworkCallback(networkCallback); } catch (RuntimeException ignored) { }
+            networkCallback = null;
+        }
+        WebSocket s = ws;
+        ws = null;
+        if (s != null) s.close(1000, "service stopped");
+        navExec.shutdownNow();
+        ioExec.shutdownNow();
         super.onDestroy();
     }
     @Override public IBinder onBind(Intent intent) { return null; }

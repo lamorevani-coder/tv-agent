@@ -22,6 +22,15 @@ public class MainActivity extends Activity {
      *  background startActivity of the installer is silently
      *  suppressed by Android (live diagnosis, 2026-12-18). */
     public static volatile boolean inForeground = false;
+    public static volatile java.lang.ref.WeakReference<MainActivity> liveInstance =
+            new java.lang.ref.WeakReference<>(null);
+    private final java.util.concurrent.ExecutorService statusExec =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "ui-status");
+                t.setDaemon(true);
+                return t;
+            });
+    private volatile boolean statusBusy = false;
 
     private TextView statusText;
     private Button updateButton;
@@ -137,12 +146,14 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (pairing != null) pairing.stop();
+        statusExec.shutdownNow();
         super.onDestroy();
     }
 
     @Override protected void onResume() {
         super.onResume();
         inForeground = true;
+        liveInstance = new java.lang.ref.WeakReference<>(this);
         refreshLoop();
         repair.resume();
         returnFromRepair();
@@ -150,6 +161,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         inForeground = false;
+        if (liveInstance.get() == this) liveInstance.clear();
         repair.pause();
         // Do not keep scanning apps every second behind a newly opened screen.
         ui.removeCallbacks(refresh);
@@ -164,6 +176,12 @@ public class MainActivity extends Activity {
 
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
+        // 0.3.6: if the service needs attention, opening TV Agent takes
+        // the owner straight to the accessibility settings once per
+        // build (see A11yAutoOpen). Runs before the repair dialog's
+        // focus check; a successful launch pauses this activity, which
+        // cancels the pending dialog offer via repair.pause().
+        if (focused) repair.maybeAutoOpen();
         repair.focus(focused);
         if (focused) returnFromRepair();
     }
@@ -191,37 +209,52 @@ public class MainActivity extends Activity {
     }
 
     private void refreshLoop() {
-        ui.postDelayed(refresh, 1000);
-        Prefs p = Prefs.load(this);
-        StringBuilder sb = new StringBuilder();
-        sb.append("Соединение: ").append(AgentService.status).append('\n');
-        sb.append("Relay: ").append(p.relayUrl).append('\n');
-        sb.append("Устройство: ").append(p.deviceId).append(" / ").append(p.deviceName).append('\n');
-        sb.append("Модель: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
-          .append(", Android ").append(Build.VERSION.RELEASE)
-          .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
-        try {
-            JSONObject caps = Capabilities.collect(this);
-            JSONObject a11y = caps.optJSONObject("a11y");
-            int hint = accessibilityHint(a11y, caps.optJSONObject("a11y_recovery"), System.currentTimeMillis());
-            TextView guidance = findViewById(R.id.a11yHint);
-            if (hint != 0) guidance.setText(hint);
-            guidance.setVisibility(hint == 0 ? View.GONE : View.VISIBLE);
-            if (a11y != null) {
-                sb.append(a11y.optBoolean("secure_enabled") ? "Разрешение есть" : "Нет разрешения")
-                  .append(a11y.optBoolean("service_connected") ? " · служба подключена" : " · служба не подключена")
-                  .append(a11y.optBoolean("control_ok") ? " · управление работает" : " · окно недоступно").append('\n');
+        ui.postDelayed(refresh, 2000);
+        if (statusBusy) return;
+        statusBusy = true;
+        final Prefs p = Prefs.load(this);
+        final String connStatus = AgentService.status;
+        statusExec.execute(() -> {
+            JSONObject caps = null;
+            try { caps = Capabilities.collect(getApplicationContext()); }
+            catch (Exception ignored) { }
+            final JSONObject finalCaps = caps;
+            final StringBuilder sb = new StringBuilder();
+            sb.append("Соединение: ").append(connStatus).append('\n');
+            sb.append("Relay: ").append(p.relayUrl).append('\n');
+            sb.append("Устройство: ").append(p.deviceId).append(" / ").append(p.deviceName).append('\n');
+            sb.append("Модель: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+              .append(", Android ").append(Build.VERSION.RELEASE)
+              .append(" (API ").append(Build.VERSION.SDK_INT).append(")\n");
+            if (finalCaps != null) {
+                JSONObject a11y = finalCaps.optJSONObject("a11y");
+                if (a11y != null) {
+                    sb.append(a11y.optBoolean("secure_enabled") ? "Разрешение есть" : "Нет разрешения")
+                      .append(a11y.optBoolean("service_connected") ? " · служба подключена" : " · служба не подключена")
+                      .append(a11y.optBoolean("control_ok") ? " · управление работает" : " · окно недоступно").append('\n');
+                }
+                sb.append("Запускаемых приложений: ").append(finalCaps.optJSONArray("launchable_apps") != null
+                        ? finalCaps.optJSONArray("launchable_apps").length() : 0);
             }
-            sb.append("Запускаемых приложений: ").append(caps.optJSONArray("launchable_apps") != null
-                    ? caps.getJSONArray("launchable_apps").length() : 0);
-        } catch (Exception ignored) { }
-        statusText.setText(sb.toString());
-        int pending = Prefs.pendingUpdateCode(this);
-        if (pending > BuildConfig.VERSION_CODE) {
-            updateButton.setText("Установить обновление " + Prefs.pendingUpdateName(this));
-            updateButton.setVisibility(View.VISIBLE);
-        } else {
-            updateButton.setVisibility(View.GONE);
-        }
+            ui.post(() -> {
+                statusBusy = false;
+                if (isDestroyed() || isFinishing()) return;
+                if (finalCaps != null) {
+                    int hint = accessibilityHint(finalCaps.optJSONObject("a11y"),
+                            finalCaps.optJSONObject("a11y_recovery"), System.currentTimeMillis());
+                    TextView guidance = findViewById(R.id.a11yHint);
+                    if (hint != 0) guidance.setText(hint);
+                    guidance.setVisibility(hint == 0 ? View.GONE : View.VISIBLE);
+                }
+                statusText.setText(sb.toString());
+                int pending = Prefs.pendingUpdateCode(MainActivity.this);
+                if (pending > BuildConfig.VERSION_CODE) {
+                    updateButton.setText("Установить обновление " + Prefs.pendingUpdateName(MainActivity.this));
+                    updateButton.setVisibility(View.VISIBLE);
+                } else {
+                    updateButton.setVisibility(View.GONE);
+                }
+            });
+        });
     }
 }

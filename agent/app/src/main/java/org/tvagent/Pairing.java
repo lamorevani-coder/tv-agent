@@ -104,10 +104,17 @@ public final class Pairing {
         try {
             String base = Updater.httpBase(Prefs.load(appCtx).relayUrl);
             if (base.isEmpty()) { fail("relay_url_empty"); return; }
-            String code = String.format(Locale.US, "%06d", new SecureRandom().nextInt(1000000));
+            SecureRandom rng = new SecureRandom();
+            String code = String.format(Locale.US, "%06d", rng.nextInt(1000000));
+            byte[] secretBytes = new byte[24];
+            rng.nextBytes(secretBytes);
+            StringBuilder secretHex = new StringBuilder(48);
+            for (byte b : secretBytes) secretHex.append(String.format(Locale.US, "%02x", b));
+            String pairSecret = secretHex.toString();
 
             JSONObject reqBody = new JSONObject();
             reqBody.put("code", code);
+            reqBody.put("pair_secret", pairSecret);
             reqBody.put("capabilities", Capabilities.collect(appCtx));
             long expiresInSec = 600;
             try (Response resp = postJson(base + "/agent/pair/request", reqBody)) {
@@ -125,6 +132,7 @@ public final class Pairing {
             long deadline = System.currentTimeMillis() + expiresInSec * 1000L;
             JSONObject pollBody = new JSONObject();
             pollBody.put("code", code);
+            pollBody.put("pair_secret", pairSecret);
             while (running && System.currentTimeMillis() < deadline) {
                 try {
                     Thread.sleep(POLL_MS);

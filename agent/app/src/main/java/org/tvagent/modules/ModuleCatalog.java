@@ -35,6 +35,13 @@ public final class ModuleCatalog {
         return scope(ctx).equals(p.getString("scope", "")) ? p.getString("hash", "") : "";
     }
 
+    /** Highest signed catalog_version accepted for this scope (0 = none).
+     *  Anti-rollback anchor for CatalogSignature; scope-bound like the hash. */
+    static int acceptedVersion(Context ctx) {
+        SharedPreferences p = store(ctx);
+        return scope(ctx).equals(p.getString("scope", "")) ? p.getInt("catalog_version", 0) : 0;
+    }
+
     private static String digest(byte[] raw) throws Exception {
         StringBuilder out = new StringBuilder(64);
         for (byte b : MessageDigest.getInstance("SHA-256").digest(raw))
@@ -98,7 +105,15 @@ public final class ModuleCatalog {
     }
 
     /** Called only for a WSS hello_ok/pong. Checksum covers the original UTF-8 bytes.
-     * Reject a bad batch atomically. Never modify installed revisions on receipt. */
+     * Reject a bad batch atomically. Never modify installed revisions on receipt.
+     *
+     * Signature gate (0.3.4): a packet carrying any of catalog_version /
+     * key_id / sigs must carry all three and pass CatalogSignature with the
+     * embedded public key — the relay is a distributor, not the root of
+     * trust. Once a signed catalog was accepted for this scope, unsigned
+     * packets are rejected for that scope (no silent downgrade). Packets
+     * without signature fields keep the legacy v1 behaviour, so an old
+     * relay still works until the first signed catalog lands. */
     public static synchronized boolean receive(Context ctx, JSONObject packet) {
         if (packet == null || !Prefs.load(ctx).relayUrl.startsWith("wss://")) return false;
         try {
@@ -109,17 +124,34 @@ public final class ModuleCatalog {
             require(raw.length <= 32768);
             String sum = digest(raw);
             require(sum.equals(packet.getString("sha256")));
-            if (sum.equals(hash(ctx))) return true;
+            boolean signed = packet.has("catalog_version") || packet.has("key_id")
+                    || packet.has("sigs");
+            int version = 0;
+            if (signed) {
+                require(packet.has("catalog_version") && packet.has("key_id")
+                        && packet.has("sigs"));
+                version = packet.getInt("catalog_version");
+                JSONArray sigArray = packet.getJSONArray("sigs");
+                List<String> sigs = new ArrayList<>();
+                for (int i = 0; i < sigArray.length(); i++) sigs.add(sigArray.getString(i));
+                CatalogSignature.Result gate = CatalogSignature.check(body, sum, version,
+                        packet.getString("key_id"), sigs, acceptedVersion(ctx), hash(ctx));
+                if (gate == CatalogSignature.Result.REJECT) return false;
+                if (gate == CatalogSignature.Result.NOOP) return true;
+            } else {
+                require(acceptedVersion(ctx) <= 0);
+                if (sum.equals(hash(ctx))) return true;
+            }
             Map<String, Entry> next = parse(body);
             Map<String, Entry> old = offers(ctx);
             for (Entry e : next.values()) {
                 for (Entry prev : Arrays.asList(old.get(e.id), installed(ctx, e.id))) {
                     if (prev != null) require(e.revision > prev.revision ||
-                            (e.revision == prev.revision && e.data.toString().equals(prev.data.toString())));
+                            (e.revision == prev.revision && sameJson(e.data, prev.data)));
                 }
             }
             store(ctx).edit().putString("scope", scope(ctx)).putString("hash", sum)
-                    .putString("offers", body).apply();
+                    .putString("offers", body).putInt("catalog_version", version).apply();
             return true;
         } catch (Exception invalid) { return false; }
     }
@@ -156,10 +188,34 @@ public final class ModuleCatalog {
         return store(ctx).getBoolean("selected." + id, false);
     }
 
+    private static boolean sameJson(Object a, Object b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        if (a instanceof JSONObject && b instanceof JSONObject) {
+            JSONObject ja = (JSONObject) a, jb = (JSONObject) b;
+            if (ja.length() != jb.length()) return false;
+            java.util.Iterator<String> it = ja.keys();
+            while (it.hasNext()) {
+                String k = it.next();
+                if (!jb.has(k) || !sameJson(ja.opt(k), jb.opt(k))) return false;
+            }
+            return true;
+        }
+        if (a instanceof JSONArray && b instanceof JSONArray) {
+            JSONArray aa = (JSONArray) a, ab = (JSONArray) b;
+            if (aa.length() != ab.length()) return false;
+            for (int i = 0; i < aa.length(); i++) {
+                if (!sameJson(aa.opt(i), ab.opt(i))) return false;
+            }
+            return true;
+        }
+        return a.equals(b);
+    }
+
     /** Re-check the exact item displayed. The catalog could have changed since OK. */
     static synchronized void install(Context ctx, Entry shown) {
         Entry current = offers(ctx).get(shown.id);
-        require(current != null && current.data.toString().equals(shown.data.toString()));
+        require(current != null && sameJson(current.data, shown.data));
         Entry previous = installed(ctx, shown.id);
         require(previous == null || previous.revision < current.revision);
         if (previous == null && current.shelf()) require(installedShelves(ctx).size() < LIMIT);

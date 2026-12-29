@@ -25,9 +25,13 @@ public class PackageReplacedReceiver extends BroadcastReceiver {
             // the NEW build's code, so BuildConfig is the new version).
             Updater.sweepPending(context);
             A11yHealth.packageReplaced(context);
-            Intent svc = new Intent(context, AgentService.class);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(svc);
-            else context.startService(svc);
+            try {
+                Intent svc = new Intent(context, AgentService.class);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(svc);
+                else context.startService(svc);
+            } catch (RuntimeException unavailable) {
+                // Service will start on next app launch if blocked by OS.
+            }
         }
     }
 }

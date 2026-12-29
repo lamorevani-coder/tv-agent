@@ -172,6 +172,31 @@ public final class A11yRepair {
         }
     }
 
+    /** 0.3.6: the owner opened the agent's own UI and the service needs
+     *  attention — open the system accessibility settings directly,
+     *  once per build (decision: A11yAutoOpen), instead of relying on
+     *  the 10-minute repair window and a dialog click. The marker is
+     *  written BEFORE the launch, so a return with the service still
+     *  unbound never loops. The one-line hint stays on the activity
+     *  under Settings (MainActivity.accessibilityHint), and the manual
+     *  flow remains for every later visit. */
+    public boolean maybeAutoOpen() {
+        if (!resumed || host.isFinishing() || host.isDestroyed()
+                || !host.hasWindowFocus() || prompt != null) return false;
+        Context ctx = host;
+        JSONObject health = A11yHealth.snapshot(ctx);
+        long start = Prefs.a11yWatchStartedAt(ctx);
+        boolean hasHistory = Prefs.a11yWatchForCode(ctx) > 0
+                || !Prefs.a11yWatchPre(ctx).isEmpty();
+        if (!A11yAutoOpen.decide(health.optBoolean("secure_enabled"),
+                health.optBoolean("service_connected"), hasHistory,
+                start > 0 && opened(ctx, start),
+                Prefs.a11yAutoOpenedForCode(ctx), BuildConfig.VERSION_CODE)) return false;
+        Prefs.markA11yAutoOpened(ctx, BuildConfig.VERSION_CODE);
+        openSettings();
+        return true;
+    }
+
     /** A caller can be destroyed without receiving a result. Its old settings
      * intent must not block Home in the next activity. */
     public static boolean settingsPending() {

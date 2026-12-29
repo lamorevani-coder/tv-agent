@@ -1,13 +1,19 @@
 package org.tvagent;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Rect;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.os.Build;
+import android.os.PowerManager;
 import android.util.DisplayMetrics;
+import android.view.Display;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -33,13 +39,41 @@ public final class Capabilities {
 
             WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
             DisplayMetrics dm = new DisplayMetrics();
-            if (wm != null) wm.getDefaultDisplay().getRealMetrics(dm);
             JSONObject screen = new JSONObject();
-            screen.put("width", dm.widthPixels);
-            screen.put("height", dm.heightPixels);
-            screen.put("density_dpi", dm.densityDpi);
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowMetrics metrics = wm.getCurrentWindowMetrics();
+                    Rect bounds = metrics.getBounds();
+                    dm.densityDpi = ctx.getResources().getConfiguration().densityDpi;
+                    screen.put("width", bounds.width());
+                    screen.put("height", bounds.height());
+                    screen.put("density_dpi", dm.densityDpi);
+                } else {
+                    wm.getDefaultDisplay().getRealMetrics(dm);
+                    screen.put("width", dm.widthPixels);
+                    screen.put("height", dm.heightPixels);
+                    screen.put("density_dpi", dm.densityDpi);
+                }
+                Display display = wm.getDefaultDisplay();
+                if (display != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                        Display.HdrCapabilities hdr = display.getHdrCapabilities();
+                        if (hdr != null) {
+                            JSONArray hdrTypes = new JSONArray();
+                            for (int t : hdr.getSupportedHdrTypes()) hdrTypes.put(t);
+                            screen.put("hdr_types", hdrTypes);
+                        }
+                    }
+                    JSONArray rates = new JSONArray();
+                    for (Display.Mode m : display.getSupportedModes()) {
+                        rates.put(Math.round(m.getRefreshRate() * 100.0) / 100.0);
+                    }
+                    screen.put("refresh_rates", rates);
+                }
+            }
             caps.put("screen", screen);
 
+            caps.put("capsule_pubkey", CapsuleKeys.publicKeyB64(ctx));
             caps.put("launchable_apps", new JSONArray(launchableApps(ctx)));
             caps.put("module_api", 1);
             caps.put("module_engines", ModuleRegistry.engines());
@@ -48,10 +82,24 @@ public final class Capabilities {
             caps.put("accessibility_enabled", health.optBoolean("secure_enabled")
                     || health.optBoolean("service_connected"));
             caps.put("a11y", health);
+            caps.put("capabilities_state", capabilitiesState(ctx, health));
             A11yHealth.observe(ctx, health);
             JSONObject recovery = A11yHealth.recoveryReport(ctx);
             if (recovery != null) caps.put("a11y_recovery", recovery);
             caps.put("audio_streams", new JSONArray(audioStreams(ctx)));
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                caps.put("audio_volume_fixed", am.isVolumeFixed());
+                JSONArray outputs = new JSONArray();
+                for (AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                    outputs.put(dev.getType());
+                }
+                caps.put("audio_outputs", outputs);
+            }
+            ActivityManager actm = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (actm != null) caps.put("low_ram", actm.isLowRamDevice());
+            PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            if (pm != null) caps.put("ignoring_battery_opt", pm.isIgnoringBatteryOptimizations(ctx.getPackageName()));
 
             // Raw facts only (processor / shell / interface) — interpretation is the server's job.
             JSONArray abis = new JSONArray();
@@ -67,6 +115,30 @@ public final class Capabilities {
                     == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION ? "television" : "other");
         } catch (Exception ignored) { /* partial inventory is still sent */ }
         return caps;
+    }
+
+    /** Explicit per-primitive availability (0.3.4), derived from the same
+     *  health facts this report already carries, so the server does not
+     *  have to infer capability from raw fields: a primitive is
+     *  "available" only when it would actually work right now. */
+    static JSONObject capabilitiesState(Context ctx, JSONObject health) {
+        JSONObject state = new JSONObject();
+        try {
+            boolean a11y = health.optBoolean("service_connected") && health.optBoolean("control_ok");
+            String a11yState = a11y ? "available" : "unavailable";
+            state.put("accessibility", a11yState);
+            state.put("home_keys", a11yState);
+            state.put("navigation", a11yState);
+            state.put("screenshot", Build.VERSION.SDK_INT >= 30 ? a11yState : "unavailable");
+            boolean media = false;
+            JSONArray active = ModuleRegistry.active(ctx);
+            for (int i = 0; i < active.length(); i++)
+                if ("media".equals(active.optString(i))) media = true;
+            state.put("media", media ? "available" : "unavailable");
+            state.put("volume", audioStreams(ctx).contains("music") ? "available" : "unavailable");
+            state.put("capsule", CapsuleKeys.hasKey(ctx) ? "available" : "unavailable");
+        } catch (Exception ignored) { /* partial state is still sent */ }
+        return state;
     }
 
     /** Launchable apps with human labels, for the device.apps command. */
