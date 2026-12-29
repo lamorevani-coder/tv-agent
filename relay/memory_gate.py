@@ -66,6 +66,8 @@ class MemoryGate:
     async def handle(self, request, device, ws, body, send):
         action = body['action']
         args = body.get('args') or {}
+        if not isinstance(args, dict):
+            return web.json_response({'ok': False, 'error': 'bad_command'}, status=400)
         key = request.headers.get('X-Api-Key','')
         ticket = request.headers.get('X-TV-Session') or body.get('session')
         async with self.locks.setdefault(device, asyncio.Lock()):
@@ -106,7 +108,7 @@ class MemoryGate:
                     self.due.pop(owner, None)
                 return web.json_response({'ok':ok, 'result':{'storage':'on_device','memory':status},
                                           **({} if ok else {'error':status})},status=200 if ok else 502)
-            if action not in ('device.state','device.apps','media.status','ui.tree','ui.shot'):
+            if action not in ('device.state','device.apps','media.status','ui.tree','ui.shot','home.status','home.get_layout'):
                 if pending and pending[0] != digest(ticket):
                     return error('previous_handoff_required', instruction='Complete previous work with knowledge.append, or knowledge.finish with outcome=no_new_knowledge then read again.')
                 self.due[owner] = (digest(ticket), time.monotonic()+86400)
@@ -137,6 +139,6 @@ async def save(send, entry):
     if not ack.get('ok'):
         return 'append_failed'
     after = await send('knowledge.read',{})
-    if complete(after) and entry['text'] in after['result']['content']:
+    if complete(after) and ('\n' + entry['text'] + '\n') in ('\n' + after['result']['content'] + '\n'):
         return 'verified'
     return 'verification_pending'

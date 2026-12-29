@@ -47,11 +47,49 @@ class CatalogTests(unittest.TestCase):
     def test_failure_does_not_replace_catalog(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "modules.json"
-            with patch.object(module_catalog, "CATALOG", path):
+            with patch.object(module_catalog, "CATALOG", path), \
+                    patch.object(module_catalog, "SIGNED", Path(tmp) / "absent.json"):
                 for invalid in [None, "[", "{}", "[null]", "0" * 70000]:
                     if invalid is not None:
                         path.write_text(invalid)
                     self.assertIsNone(module_catalog.offer(facts()))
+
+
+class SignedCatalogTests(unittest.TestCase):
+    """Signed envelope present in the repo (tools/sign_catalog.py). The
+    packet must stay v1-shaped for pre-0.3.4 agents and add the signature
+    fields for verifying agents."""
+
+    def test_signed_offer_shape_and_selection(self):
+        packet = module_catalog.offer(facts("ru.ivi.client"))
+        self.assertEqual(packet["v"], 1)
+        self.assertEqual(hashlib.sha256(packet["body"].encode()).hexdigest(), packet["sha256"])
+        self.assertEqual(packet["catalog_version"], 1)
+        self.assertTrue(packet["key_id"].startswith("ed25519-"))
+        entries = json.loads(packet["body"])
+        self.assertEqual([e["id"] for e in entries], ["home", "media", "shelf.cinema"])
+        self.assertEqual(len(packet["sigs"]), len(entries))
+
+    def test_signed_have_hash_suppresses_offer(self):
+        packet = module_catalog.offer(facts())
+        self.assertIsNone(module_catalog.offer(facts(), have=packet["sha256"]))
+
+    def test_tampered_envelope_fails_closed(self):
+        envelope = json.loads(module_catalog.SIGNED.read_text(encoding="utf-8"))
+        envelope["entries"][0]["body_json"] += " "
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "modules.signed.json"
+            path.write_text(json.dumps(envelope, ensure_ascii=False))
+            with patch.object(module_catalog, "SIGNED", path):
+                self.assertIsNone(module_catalog.offer(facts()))
+
+    def test_missing_envelope_falls_back_to_unsigned_v1(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(module_catalog, "SIGNED", Path(tmp) / "absent.json"):
+                packet = module_catalog.offer(facts())
+        self.assertEqual(packet["v"], 1)
+        self.assertNotIn("catalog_version", packet)
+        self.assertNotIn("sigs", packet)
 
 
 class WebSocketTests(unittest.IsolatedAsyncioTestCase):
@@ -59,6 +97,7 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         for change in (patch.dict(os.environ, RELAY_API_KEY="test"),
+                       patch.object(module_catalog, "SIGNED", Path(tmp.name) / "absent.json"),
                        patch.multiple(relay, REGISTRY=tmp.name + "/devices.json", current_payload=lambda: None)):
             change.start()
             self.addCleanup(change.stop)
