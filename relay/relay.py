@@ -965,6 +965,11 @@ class Relay:
                      "episode": args.get("episode")}, 45)
                 play = data.get("play") or {}
                 file_url = play.get("file")
+                if file_url and file_url.startswith("//"):
+                    # Protocol-relative CDN URL: a browser resolves it
+                    # against the page scheme, the TV player cannot —
+                    # it died with media_error what=1 (2026-12-29).
+                    file_url = "https:" + file_url
                 if not file_url:
                     return done({"ok": False, "error": "seasonvar_unresolved"},
                                 ok=False, error="seasonvar_unresolved")

@@ -188,16 +188,31 @@ def _decode_playerjs_file(field):
     if not field:
         return None
     if not field.startswith("#2"):
-        return field  # plain URL already
+        return _abs_url(field)  # plain URL already
     # Verified live 2026-12-29 on real playlists: the payload is one base64
     # string; the decoy chunk "b2xvbG8=" (base64 of "ololo") is glued into
     # it, and "//" marks the glue points. Removing both restores the
     # continuous base64, which decodes to the direct mp4 URL.
     cleaned = field[2:].replace("//", "").replace("b2xvbG8=", "")
     try:
-        return base64.b64decode(cleaned).decode("utf-8", "replace")
+        return _abs_url(base64.b64decode(cleaned).decode("utf-8", "replace"))
     except Exception:
         return None
+
+
+def _abs_url(u):
+    """The decoded URL is protocol-relative ("//cdn…/file.mp4"): the site's
+    Playerjs resolves it against the page scheme in a browser, but a raw
+    schemeless URI is unplayable for the TV's MediaPlayer (media_error
+    what=1 extra=0, verified live 2026-12-29). Make it absolute."""
+    if not u:
+        return u
+    u = u.strip()
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("/"):
+        return BASE + u
+    return u
 
 
 def _fetch_serial(url):
@@ -307,21 +322,33 @@ def get_resume():
     """Account lists from /resume ("Хочу посмотреть" / "Посмотрел" /
     history). Requires the account session — this, not quality, is what
     the login buys the module (verified live 2026-12-29: /resume works
-    on Vol's account and holds his lists). Parser is generic (serial
-    links + titles from the page) and is NOT verified against a live
-    logged-in page from this service — no credentials exist server-side
-    yet; treat its output shape as provisional until first real login."""
+    on Vol's account and holds his lists). Parser verified against the
+    live logged-in page 2026-12-29: entries are .pgs-marks-el blocks —
+    an <a href="/serial-….html#rewind=…"> wrapping a poster, with the
+    title in .pgs-marks-name and progress in .pgs-marks-current
+    ("11 из 12"). The previous plain-anchor regex matched nothing on
+    this markup and returned an empty list."""
     if not _logged_in:
         raise PermissionError("session_required")
     def produce():
         html = fetch(BASE + "/resume")
         out, seen = [], set()
-        for href, title in re.findall(
-                r'<a href="(/serial-\d+-[^"]+\.html)"[^>]*>([^<]{2,120})</a>', html):
-            if href in seen:
+        for block in html.split("pgs-marks-el")[1:]:
+            block = block[:1800]
+            hm = re.search(r'href="(/serial-\d+-[^"#]+?\.html)[#"]', block)
+            nm = re.search(r'pgs-marks-name"[^>]*>([^<]+)<', block)
+            if not hm or not nm:
                 continue
-            seen.add(href)
-            out.append({"title": title.strip(), "url": BASE + href})
+            url = BASE + hm.group(1).strip()
+            if url in seen:
+                continue
+            seen.add(url)
+            item = {"title": nm.group(1).strip(), "url": url}
+            cm = re.search(r'pgs-marks-current"[^>]*>(.*?)</div>', block, re.S)
+            if cm:
+                item["progress"] = re.sub(
+                    r"\s+", " ", re.sub(r"<[^>]+>", "", cm.group(1))).strip()
+            out.append(item)
         return {"items": out, "session": session_state()}
     return cached("resume.json", 60, produce)
 
