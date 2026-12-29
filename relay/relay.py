@@ -218,6 +218,7 @@ ACTION_SCOPES = {
     "home.status": "observe",
     "seasonvar.status": "observe", "seasonvar.updates": "observe",
     "seasonvar.search": "observe", "seasonvar.card": "observe",
+    "seasonvar.catalog": "observe", "seasonvar.filters": "observe",
     "seasonvar.resume": "observe", "seasonvar.play": "media",
     "ui.shot": "screenshot", "screen.shot": "screenshot",
     "device.screenshot": "screenshot",
@@ -431,6 +432,7 @@ def build_profile(report):
         if isinstance(enabled, list) and "seasonvar" in enabled:
             actions += ["seasonvar.status", "seasonvar.updates",
                         "seasonvar.search", "seasonvar.card",
+                        "seasonvar.catalog", "seasonvar.filters",
                         "seasonvar.play", "seasonvar.resume"]
     if "music" in streams:
         actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
@@ -954,6 +956,18 @@ class Relay:
                                 ok=False, error="url_required")
                 data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
                 return done({"ok": True, "result": {"serial": data.get("serial")}})
+            if action == "seasonvar.filters":
+                data = await asyncio.to_thread(seasonvar_api, "/api/filters")
+                return done({"ok": True, "result": {"filters": data.get("filters")}})
+            if action == "seasonvar.catalog":
+                params = {}
+                for k in ("origin", "country", "genre", "year", "sort", "page"):
+                    v = args.get(k)
+                    if v is not None and str(v) != "":
+                        params[k] = str(v)
+                data = await asyncio.to_thread(
+                    seasonvar_api, "/api/catalog", params, 90)
+                return done({"ok": True, "result": {"catalog": data.get("catalog")}})
             if action == "seasonvar.play":
                 url = str(args.get("url") or "")
                 if not url:
@@ -1344,7 +1358,8 @@ class Relay:
         """Device-token data door for the TV's own SeasonVar module UI
         (same auth pattern as /agent/update.json): the module renders
         catalog screens from the server-side service and never talks to
-        seasonvar.ru itself. kind in {status, updates, search, serial}."""
+        seasonvar.ru itself. kind in {status, updates, search, serial,
+        catalog, filters}."""
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         kind = request.match_info["kind"]
@@ -1377,6 +1392,18 @@ class Relay:
                     return web.json_response({"ok": False, "error": "url_required"}, status=400)
                 data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
                 return web.json_response({"ok": True, "serial": data.get("serial")})
+            if kind == "filters":
+                data = await asyncio.to_thread(seasonvar_api, "/api/filters")
+                return web.json_response({"ok": True, "filters": data.get("filters")})
+            if kind == "catalog":
+                params = {}
+                for k in ("origin", "country", "genre", "year", "sort", "page"):
+                    v = request.query.get(k)
+                    if v:
+                        params[k] = v
+                data = await asyncio.to_thread(
+                    seasonvar_api, "/api/catalog", params, 90)
+                return web.json_response({"ok": True, "catalog": data.get("catalog")})
             raise web.HTTPNotFound()
         except web.HTTPException:
             raise
