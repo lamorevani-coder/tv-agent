@@ -7,6 +7,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.tvagent.modules.home.HomeModule;
 import org.tvagent.modules.media.MediaModule;
+import org.tvagent.modules.seasonvar.SeasonvarModule;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -34,6 +35,7 @@ public final class ModuleRegistry {
         initialised = true;
         MODULES.add(new HomeModule(appContext));
         MODULES.add(new MediaModule(appContext));
+        MODULES.add(new SeasonvarModule(appContext));
         // Future modules register here, one line each.
     }
 
@@ -78,7 +80,7 @@ public final class ModuleRegistry {
     }
 
     public static JSONArray engines() {
-        return new JSONArray().put("home").put("media").put("shelf");
+        return new JSONArray().put("home").put("media").put("shelf").put("seasonvar");
     }
 
     public static JSONArray active(Context ctx) {

@@ -64,6 +64,13 @@
             android:screenOrientation="landscape"
             android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
+        <!-- Module "seasonvar" (agent 0.4.1): series catalog screens.
+             Not exported — opened from EnterCord Home or the module's
+             own seasonvar.open action. -->
+        <activity android:name=".modules.seasonvar.SeasonvarActivity" android:exported="false"
+            android:screenOrientation="landscape"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <!-- Player module: renders HLS inside the agent
              (media.play / media.stop). Not exported — only the agent's own
              service may open it. singleTop: a repeated media.play while the

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SeasonVar module icon (vector form of icon/seasonvar.svg):
+     dark rounded tile, amber play mark over stacked episode lines. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="512" android:viewportHeight="512">
+    <path android:pathData="M112,16 h288 a96,96 0 0 1 96,96 v288 a96,96 0 0 1 -96,96 h-288 a96,96 0 0 1 -96,-96 v-288 a96,96 0 0 1 96,-96 z"
+        android:fillColor="#17181d"
+        android:strokeColor="#f5a623" android:strokeWidth="10"/>
+    <path android:pathData="M96,368 h320" android:strokeColor="#3d414d"
+        android:strokeWidth="26" android:strokeLineCap="round"/>
+    <path android:pathData="M96,424 h234" android:strokeColor="#3d414d"
+        android:strokeWidth="26" android:strokeLineCap="round"/>
+    <path android:pathData="M208,128 L392,256 L208,384 Z" android:fillColor="#f5a623"/>
+</vector>

@@ -85,6 +85,11 @@ public final class ModuleCatalog {
                 JSONArray items = obj.getJSONArray("labels");
                 require(items.length() == 3);
                 for (int i = 0; i < 3; i++) label(items.get(i), 32);
+            } else if (engine.equals("seasonvar")) {
+                require(id.equals("seasonvar") && obj.length() == 6);
+                JSONArray items = obj.getJSONArray("labels");
+                require(items.length() == 3);
+                for (int i = 0; i < 3; i++) label(items.get(i), 32);
             } else {
                 require(engine.equals("media") && id.equals("media") && obj.length() == 6);
                 require(obj.get("controls") instanceof Boolean);

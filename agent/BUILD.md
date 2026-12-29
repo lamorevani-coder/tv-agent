@@ -1,5 +1,30 @@
 # TV Agent APK — сборка
 
+## 0.4.1 · Модуль SeasonVar
+
+Код версии 41. Новый нативный модуль №3 `seasonvar`
+(`org.tvagent.modules.seasonvar`): каталог сериалов seasonvar.ru —
+обновления, поиск, карточка сериала, выбор озвучки и серии; данные —
+только от relay (`/agent/seasonvar/*`, токен устройства), сессия сайта
+живёт в серверном сервисе на rs8000, ТВ кред и кук не видит. Качество
+подписано сайтом per-episode в названии серии и показывается как есть.
+Включённый модуль добавляет карточку в сетку EnterCord Home.
+Регистрация — одна строка в `ModuleRegistry`, engine `seasonvar`
+добавлен в `ModuleCatalog` и `ModuleRegistry.engines()`; запись
+каталога подписана (catalog_version 2). Заодно `HomeModule.version()`
+больше не возвращает захардкоженное «0.3.2», а `BuildConfig.VERSION_NAME`.
+Серверная часть: сервис SeasonVar (контейнер `seasonvar` в compose
+рядом с tv-relay, 127.0.0.1:18891), relay проксирует `seasonvar.*`
+(status/updates/search/card — relay-side; play — свежий резолв +
+`media.play`, на guarded-устройствах через memory gate; resume —
+состояние на ТВ). Сборка — build-tv1.sh, успешно. Сертификат
+cf90bb7d…. Опубликовано в канал relay 2026-12-29: versionCode 41,
+versionName 0.4.1, sha256 APK
+d1808ea523be5d1348a8d430924f08de2f05ba36316cd3ae60ecadebe123b7b1,
+размер 1 500 588 байт. Установка на ТВ — кнопка владельца; после
+установки модуль включается локально в списке модулей. Откат:
+переопубликовать содержимое 0.4.0 (sha256 7c146d8f…) под versionCode 42.
+
 ## 0.4.0 · Hardening agy поверх 0.3.6
 
 Код версии 40. База — опубликованная 0.3.6 (все фичи 0.3.4–0.3.6

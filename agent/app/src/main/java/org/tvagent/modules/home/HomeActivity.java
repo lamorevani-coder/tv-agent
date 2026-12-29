@@ -11,6 +11,8 @@ import org.tvagent.R;
 import org.tvagent.A11yRepair;
 import org.tvagent.modules.ModuleActivity;
 import org.tvagent.modules.ModuleCatalog;
+import org.tvagent.modules.seasonvar.SeasonvarActivity;
+import org.tvagent.modules.seasonvar.SeasonvarModule;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -354,6 +356,20 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             shelf.items.clear();
             for (String id : HomeOrder.sorted(members.keySet(),order(shelf.id))) shelf.items.add(members.get(id));
         }
+        // Module cards (agent 0.4.1): an enabled native module adds its
+        // own card to the home grid — SeasonVar first. The card is a
+        // pseudo-entry, not an installed app; launch()/tile() special-
+        // case its id. Owner choice only: no card while disabled.
+        if (filter.isEmpty() && !drawer && SeasonvarModule.isEnabled(this)) {
+            Entry sv = new Entry("module:seasonvar", "SeasonVar — сериалы");
+            if (!rows.isEmpty() && "pins".equals(rows.get(0).id)) {
+                rows.get(0).items.add(0, sv);
+            } else {
+                Shelf modules = new Shelf("modules", "Модули", HomeGrid.COLS);
+                modules.items.add(sv);
+                rows.add(0, modules);
+            }
+        }
         if (loaded && rows.isEmpty() && !onTools) tool = filter.isEmpty() ? APPS : 0;
         grid = new HomeGrid();
         int row = 0, col = 0;
@@ -450,7 +466,8 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         }
         Shelf line = rows.get(grid.row);
         Entry e = line.items.get(grid.col);
-        String name = apps.get(e.pkg).name;
+        Entry appEntry = apps.get(e.pkg);
+        String name = appEntry == null ? e.name : appEntry.name;
         if (moving != null) {
             title.setText(e.name);
             subtitle.setText("Перемещение   ·   "+(moving.position()+1)+" из "+moving.draft.size());
@@ -480,7 +497,7 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
             if (moving != null) finishMove(true); else launch(e.pkg);
         });
         card.setOnLongClickListener(v -> {
-            if (moving == null) {
+            if (moving == null && !"module:seasonvar".equals(e.pkg)) {
                 grid.select(r,col);
                 onTools = false;
                 updateHero();
@@ -526,7 +543,9 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
         HomeApps.Art art = source.cache.get(e.pkg);
         paintCard(card,art);
         icon.setImageResource(android.R.drawable.sym_def_app_icon);
-        if (art != null) {
+        if ("module:seasonvar".equals(e.pkg)) {
+            icon.setImageResource(R.drawable.seasonvar_icon);
+        } else if (art != null) {
             if (art.icon != null) icon.setImageBitmap(art.icon);
         } else {
             source.worker.execute(() -> {
@@ -950,6 +969,10 @@ public class HomeActivity extends Activity implements SharedPreferences.OnShared
     }
 
     private void launch(String id) {
+        if ("module:seasonvar".equals(id)) {
+            open(new Intent(this, SeasonvarActivity.class));
+            return;
+        }
         try {
             PackageManager pm = getPackageManager();
             Intent i = pm.getLeanbackLaunchIntentForPackage(id);
