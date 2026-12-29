@@ -1,6 +1,6 @@
 {
  "v": 2,
- "catalog_version": 1,
+ "catalog_version": 2,
  "key_id": "ed25519-9620e88016cb1398",
  "entries": [
   {
@@ -18,7 +18,7 @@
     ]
    },
    "body_json": "{\"description\":\"Домашний экран с избранным и быстрым доступом. Для перехвата кнопки Home нужны специальные возможности.\",\"engine\":\"home\",\"id\":\"home\",\"labels\":[\"Избранное\",\"Быстрый доступ\",\"Все приложения\"],\"name\":\"EnterCord Home\",\"revision\":1}",
-   "sig": "xS/1cOhzTxF5VLJQyXrlrVimAGDV7cvZ4J60drtpX86Y82jYeBsXugXW+kJhDBuhh+AWrSpz4VGG4wYRSIE6Bw=="
+   "sig": "+kYqzFGCVUS6DhPlLADZVJ5Q7TvtO5lEN5uTYmwNkeoc6sFLXxYV0qX4YsiG8hHilItZx9EQ0WnLy7xywIW/AA=="
   },
   {
    "def": {
@@ -31,7 +31,24 @@
     "controls": true
    },
    "body_json": "{\"controls\":true,\"description\":\"Воспроизводит видео по команде агента. Примените настройки, чтобы при следующем запуске появилась панель управления с пульта.\",\"engine\":\"media\",\"id\":\"media\",\"name\":\"Плеер\",\"revision\":1}",
-   "sig": "lNBCaoSBuHHPoG1Bjk1IQQYtVlpbfoGTceO4IlqOx6y1L2n8QcdtonYIGoPv+oJ+T/2AGJkVU3byVewUGSQ8DQ=="
+   "sig": "8cwJxOa4Dc9PPvaMJvLPaSq2HW8ReO9ZmaW9CimkhMCFY+YD+45y3RrLQo7Q6tl6qwziBcBAxEt1TOfqQraTCA=="
+  },
+  {
+   "def": {
+    "id": "seasonvar",
+    "engine": "seasonvar",
+    "revision": 1,
+    "min_api": 26,
+    "name": "SeasonVar — сериалы",
+    "description": "Каталог сериалов SeasonVar: обновления, поиск, выбор сезона, озвучки и серии. Вход в аккаунт выполняется на сервере; телевизор пароль не видит.",
+    "labels": [
+     "Обновления",
+     "Поиск",
+     "Мои сериалы"
+    ]
+   },
+   "body_json": "{\"description\":\"Каталог сериалов SeasonVar: обновления, поиск, выбор сезона, озвучки и серии. Вход в аккаунт выполняется на сервере; телевизор пароль не видит.\",\"engine\":\"seasonvar\",\"id\":\"seasonvar\",\"labels\":[\"Обновления\",\"Поиск\",\"Мои сериалы\"],\"name\":\"SeasonVar — сериалы\",\"revision\":1}",
+   "sig": "GZ0rtbWzRW6VuvP2Xxl1bDWuCh/cLgjWgfmmyP6+LCd7zNjt0CtnC6fLywgXSB6qcopts/hRyNBwAmd4zjggAw=="
   },
   {
    "def": {
@@ -52,7 +69,7 @@
     ]
    },
    "body_json": "{\"description\":\"Отдельный ряд онлайн-кинотеатров в EnterCord Home. Показывает только установленные приложения.\",\"engine\":\"shelf\",\"id\":\"shelf.cinema\",\"name\":\"Кино и сериалы\",\"packages\":[\"tv.okko.androidtv\",\"ru.kinopoisk.tv\",\"ru.ivi.tv\",\"ru.ivi.client\",\"com.netflix.ninja\",\"com.amazon.amazonvideo.livingroom\",\"com.disney.disneyplus\"],\"revision\":1}",
-   "sig": "H58GOGJnS0A3kLolXPEwWsrNbH7pJvhuVss3+M8GWJE3ZGTE86drqDZP4h51H2k16T3CUlXAz/rIQpGsLNOKAw=="
+   "sig": "EZ57rWeHJbPe6bt06h6z8y64qNDD0ymqHLWY97TTImBLJivW8le4d4VMkNmsSL3zILU8keP8SFyG5oCVkC6rBQ=="
   },
   {
    "def": {
@@ -70,7 +87,7 @@
     ]
    },
    "body_json": "{\"description\":\"Отдельный ряд музыкальных приложений в EnterCord Home.\",\"engine\":\"shelf\",\"id\":\"shelf.music\",\"name\":\"Музыка\",\"packages\":[\"com.spotify.tv.android\",\"com.google.android.youtube.tvmusic\",\"ru.yandex.music.tv\",\"com.amazon.music.tv\"],\"revision\":1}",
-   "sig": "TlEsazcauaBsQoSBQmkrAb1PYfSspnG7eU7BEzB0/jWVTaB+4XsQP0hGuqAhUGwOqBr6c+J9oj44LEhdyNkeCg=="
+   "sig": "pmfPJEudOH7kXT8au3OHf6iRyta8Wx0kn1BIDNPFIT5emgnbQEiDqVMKQ9TU9UwK/ZddXwYtR3Bi8vjYSEyCDg=="
   }
  ]
 }

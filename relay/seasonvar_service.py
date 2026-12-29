@@ -1,0 +1,403 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SeasonVar catalog service — prototype (server side of the `seasonvar` TV Agent module).
+
+Stdlib only, in the relay stack style. The service holds the seasonvar.ru
+session (guest now, Vol's Premium account later) on the SERVER; the TV never
+sees credentials or cookies. It exposes small JSON endpoints the future
+Android module renders:
+
+  GET /api/updates            -> today's updates (RSS, cached)
+  GET /api/search?q=<text>    -> [{id, title, url, poster}]
+  GET /api/serial/<page-id>   -> card: meta + translations + episodes
+                                 (episode.file = direct mp4 URL the site's
+                                  own Playerjs would play, decoded from the
+                                  playlist the site itself serves)
+
+Auth hook (NOT exercised in the prototype — no credentials yet):
+  if env SEASONVAR_LOGIN / SEASONVAR_PASSWORD are present, login() POSTs the
+  site's own form (/?mod=login, fields login/password) once and keeps the
+  session cookies in memory + an optional cookie file on the server only.
+
+Session states (corrected 2026-12-29 after a live sign-in check of Vol's
+saved account): "guest" | "account" | "premium". The saved account is an
+ordinary account WITHOUT active Premium (profile has no Premium badge or
+date; /premium only offers purchase — 299 RUB/mo at check time), so
+"premium" is reported ONLY when _detect_premium() actually finds a
+Premium marker/date in the logged-in pages — never by default. The real
+value of the account session for this module is /resume ("Хочу
+посмотреть" / "Посмотрел" lists and history), not quality: the
+authorized player has no quality dropdown, only an HD toggle/indicator,
+and quality is labelled per episode in playlist titles ("1 серия
+SD/FullHD") — the UI therefore shows episode titles verbatim.
+
+Verified live 2026-12-29 against seasonvar.ru (guest session):
+  - /search?q= works, results in .pgs-search-wrap
+  - /rss.php works (updates feed)
+  - serial page carries `var pl = {'0': "/playls2/<secureMark>/trans/<id>/plist.txt?time=.."}`
+    per translation; the playlist requires the cookies set by the serial page
+    (403 without them) and returns JSON episodes whose `file` field is the
+    Playerjs obfuscation: '#2' + base64 chunks interleaved with fake chunks
+    that decode to "ololo"; concatenating the real chunks and base64-decoding
+    yields the direct mp4 URL (plain mp4 on the site's CDN, no DRM seen).
+Premium differences (HD/FullHD variants, no preroll ads, downloads) are per
+the public /premium page and are NOT verified until Vol's login is connected.
+"""
+import base64
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+BASE = "https://seasonvar.ru"
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+      "Chrome/120 Safari/537.36")
+CACHE_DIR = os.environ.get("SEASONVAR_CACHE",
+                           os.path.join(os.path.dirname(__file__), ".cache"))
+CACHE_TTL = 600  # seconds
+
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+_cj = CookieJar()
+_opener = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(_cj))
+_opener.addheaders = [("User-Agent", UA)]
+_logged_in = False
+_premium_until = None  # set only when a Premium date is actually seen
+
+
+def session_state():
+    """guest | account | premium — premium ONLY on positive detection."""
+    if not _logged_in:
+        return "guest"
+    return "premium" if _premium_until else "account"
+
+
+def _detect_premium():
+    """Look for a real Premium marker in a logged-in page. Conservative:
+    an explicit "Premium/Премиум до <date>" style marker or a premium
+    account badge; absence of a marker means ordinary account (this is
+    the verified state of Vol's saved account, 2026-12-29). Untested
+    against a truly Premium account — no such credentials exist here."""
+    global _premium_until
+    try:
+        html = fetch(BASE + "/")
+    except Exception:
+        return
+    m = re.search(r"(?:Premium|Премиум)[^<]{0,40}?(\d{2}\.\d{2}\.\d{4})", html)
+    if m:
+        _premium_until = m.group(1)
+
+
+def login():
+    """POST the site's own login form if credentials are configured.
+
+    Credentials come only from the server environment (set by the owner via
+    the secure setup flow); they are never accepted from clients and never
+    logged. Returns True when a login POST was performed. Untested until
+    Vol connects his account — the guest path below is what is verified.
+    """
+    global _logged_in
+    user = os.environ.get("SEASONVAR_LOGIN")
+    pw = os.environ.get("SEASONVAR_PASSWORD")
+    if not user or not pw:
+        return False
+    data = urllib.parse.urlencode({"login": user, "password": pw}).encode()
+    req = urllib.request.Request(BASE + "/?mod=login", data=data)
+    _opener.open(req, timeout=25).read()
+    _logged_in = True
+    _detect_premium()
+    return True
+
+
+def fetch(url, referer=None):
+    req = urllib.request.Request(url)
+    if referer:
+        req.add_header("Referer", referer)
+    with _opener.open(req, timeout=25) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def cached(key, ttl, producer):
+    path = os.path.join(CACHE_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", key))
+    if os.path.exists(path) and time.time() - os.path.getmtime(path) < ttl:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    data = producer()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    return data
+
+
+# ---------------------------------------------------------------- updates
+def get_updates(limit=20):
+    def produce():
+        xml = fetch(BASE + "/rss.php")
+        root = ET.fromstring(xml)
+        out = []
+        for item in root.iter("item"):
+            out.append({
+                "title": (item.findtext("title") or "").strip(),
+                "url": (item.findtext("link") or "").strip(),
+                "date": (item.findtext("pubDate") or "").strip(),
+            })
+            if len(out) >= limit:
+                break
+        return out
+    return cached("updates.json", CACHE_TTL, produce)
+
+
+# ----------------------------------------------------------------- search
+def get_search(query):
+    def produce():
+        html = fetch(BASE + "/search?" + urllib.parse.urlencode({"q": query}))
+        out = []
+        for href, pid, img, info in re.findall(
+                r'<a href="(/serial-(\d+)-[^"]+\.html)" class="pst">\s*'
+                r'<img src="([^"]*)"[^>]*>\s*</a>\s*'
+                r'<div class="pgs-search-info">(.*?)</div>', html, re.S):
+            links = re.findall(r'<a href="[^"]+">([^<]+)</a>', info)
+            seasons = re.search(r"Сезонов:\s*(\d+)", info)
+            out.append({
+                "page_id": int(pid),
+                "title": links[0].strip() if links else "",
+                "title_en": links[1].strip() if len(links) > 1 else None,
+                "seasons": int(seasons.group(1)) if seasons else None,
+                "url": BASE + href,
+                "poster": ("https:" + img) if img.startswith("//") else img,
+            })
+        return out
+    return cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
+
+
+# ----------------------------------------------------------------- serial
+def _decode_playerjs_file(field):
+    """Decode the `file` obfuscation the site's own Playerjs uses.
+
+    '#2' prefix, then base64 chunks separated by '//'; chunks that decode
+    to 'ololo' are decoys. Concatenated real chunks base64-decode to the
+    direct file URL. Verified live 2026-12-29.
+    """
+    if not field:
+        return None
+    if not field.startswith("#2"):
+        return field  # plain URL already
+    # Verified live 2026-12-29 on real playlists: the payload is one base64
+    # string; the decoy chunk "b2xvbG8=" (base64 of "ololo") is glued into
+    # it, and "//" marks the glue points. Removing both restores the
+    # continuous base64, which decodes to the direct mp4 URL.
+    cleaned = field[2:].replace("//", "").replace("b2xvbG8=", "")
+    try:
+        return base64.b64decode(cleaned).decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
+def _fetch_serial(url):
+    def produce():
+        html = fetch(url)
+        title_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
+        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else ""
+        season_id = re.search(r'data-id-season="(\d+)"', html)
+        serial_id = re.search(r'data-id-serial="(\d+)"', html)
+        poster_m = re.search(r'pgs-sinfo-img[^>]*>.*?url\(([^)]+)\)', html, re.S) or \
+            re.search(r'<img[^>]+src="(//cdn\.svstat\.net/[^"]*poster[^"]*)"', html)
+        # translations: var pl = {'0': "/playls2/...", '1': ...}
+        pl = {}
+        pm = re.search(r"var pl = \{(.*?)\};", html, re.S)
+        if pm:
+            for k, v in re.findall(r"'(\d+)':\s*\"([^\"]+)\"", pm.group(1)):
+                pl[k] = v
+        # translation labels, when present in the page (tab names)
+        labels = re.findall(r'data-translate="(\d+)"[^>]*>([^<]+)<', html)
+        label_map = {k: v.strip() for k, v in labels}
+        translations = []
+        for key in sorted(pl, key=lambda x: int(x)):
+            plist_url = BASE + pl[key]
+            raw = fetch(plist_url, referer=url)
+            episodes = []
+            for ep in json.loads(raw):
+                episodes.append({
+                    "id": ep.get("id"),
+                    "title": re.sub(r"<[^>]+>", " ", ep.get("title", "")).strip(),
+                    "file": _decode_playerjs_file(ep.get("file", "")),
+                    "subtitle": ep.get("subtitle") or None,
+                })
+            translations.append({
+                "key": key,
+                "label": label_map.get(key),
+                "episodes": episodes,
+            })
+        return {
+            "title": title,
+            "url": url,
+            "season_id": int(season_id.group(1)) if season_id else None,
+            "serial_id": int(serial_id.group(1)) if serial_id else None,
+            "poster": poster_m.group(1) if poster_m else None,
+            "session": session_state(),
+            "translations": translations,
+        }
+    return produce()
+
+
+def get_serial_by_url(url):
+    slug = re.sub(r"[^A-Za-z0-9_.-]", "_", url.rsplit("/", 1)[-1])
+    return cached("serial_" + slug + ".json", CACHE_TTL, lambda: _fetch_serial(url))
+
+
+def get_play(url, translation=None, episode=None):
+    """Resolve one episode's direct file URL FRESH (never from cache):
+    the site's secureMark rotates per visit, so a cached playlist is
+    dead by the time the owner presses Play. Returns the same decoded
+    mp4 URL the site's own Playerjs would play in this session."""
+    card = _fetch_serial(url)
+    translations = card.get("translations") or []
+    if not translations:
+        raise ValueError("no_translations")
+    chosen = None
+    if translation is not None:
+        for tr in translations:
+            if str(tr.get("key")) == str(translation):
+                chosen = tr
+                break
+    if chosen is None:
+        chosen = translations[0]
+    episodes = chosen.get("episodes") or []
+    if not episodes:
+        raise ValueError("no_episodes")
+    ep = None
+    if episode is not None:
+        for cand in episodes:
+            if cand.get("id") is not None and str(cand.get("id")) == str(episode):
+                ep = cand
+                break
+        if ep is None:
+            try:
+                idx = int(episode)
+                if 1 <= idx <= len(episodes):
+                    ep = episodes[idx - 1]
+                elif 0 <= idx < len(episodes):
+                    ep = episodes[idx]
+            except (TypeError, ValueError):
+                ep = None
+    if ep is None:
+        ep = episodes[0]
+    if not ep.get("file"):
+        raise ValueError("episode_file_unresolved")
+    return {
+        "file": ep["file"],
+        "title": ep.get("title"),
+        "subtitle": ep.get("subtitle"),
+        "episode_id": ep.get("id"),
+        "translation": chosen.get("key"),
+        "translation_label": chosen.get("label"),
+        "serial_title": card.get("title"),
+        "session": session_state(),
+    }
+
+
+def get_resume():
+    """Account lists from /resume ("Хочу посмотреть" / "Посмотрел" /
+    history). Requires the account session — this, not quality, is what
+    the login buys the module (verified live 2026-12-29: /resume works
+    on Vol's account and holds his lists). Parser is generic (serial
+    links + titles from the page) and is NOT verified against a live
+    logged-in page from this service — no credentials exist server-side
+    yet; treat its output shape as provisional until first real login."""
+    if not _logged_in:
+        raise PermissionError("session_required")
+    def produce():
+        html = fetch(BASE + "/resume")
+        out, seen = [], set()
+        for href, title in re.findall(
+                r'<a href="(/serial-\d+-[^"]+\.html)"[^>]*>([^<]{2,120})</a>', html):
+            if href in seen:
+                continue
+            seen.add(href)
+            out.append({"title": title.strip(), "url": BASE + href})
+        return {"items": out, "session": session_state()}
+    return cached("resume.json", 60, produce)
+
+
+# -------------------------------------------------------------------- API
+class Handler(BaseHTTPRequestHandler):
+    def _json(self, obj, code=200):
+        body = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            u = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(u.query)
+            if u.path == "/api/updates":
+                self._json({"ok": True, "items": get_updates()})
+            elif u.path == "/api/search":
+                q = (qs.get("q") or [""])[0]
+                if not q:
+                    return self._json({"ok": False, "error": "q_required"}, 400)
+                self._json({"ok": True, "items": get_search(q)})
+            elif u.path == "/api/serial":
+                url = (qs.get("url") or [""])[0]
+                if not url.startswith(BASE + "/serial-"):
+                    return self._json({"ok": False, "error": "bad_url"}, 400)
+                self._json({"ok": True, "serial": get_serial_by_url(url)})
+            elif u.path == "/api/play":
+                url = (qs.get("url") or [""])[0]
+                if not url.startswith(BASE + "/serial-"):
+                    return self._json({"ok": False, "error": "bad_url"}, 400)
+                self._json({"ok": True, "play": get_play(
+                    url, (qs.get("translation") or [None])[0],
+                    (qs.get("episode") or [None])[0])})
+            elif u.path == "/api/resume":
+                if not _logged_in:
+                    return self._json({"ok": False, "error": "session_required"}, 403)
+                self._json({"ok": True, "resume": get_resume()})
+            elif u.path == "/api/health":
+                out = {"ok": True, "session": session_state()}
+                if _premium_until:
+                    out["premium_until"] = _premium_until
+                self._json(out)
+            else:
+                self._json({"ok": False, "error": "not_found"}, 404)
+        except Exception as e:  # honest error surface, no silent stubs
+            self._json({"ok": False, "error": type(e).__name__ + ": " + str(e)}, 502)
+
+    def log_message(self, *a):
+        pass
+
+
+def main():
+    login()  # no-op without env credentials (prototype = guest session)
+    if len(sys.argv) > 1 and sys.argv[1] == "demo":
+        mode = sys.argv[2] if len(sys.argv) > 2 else "updates"
+        if mode == "updates":
+            print(json.dumps(get_updates(8), ensure_ascii=False, indent=1))
+        elif mode == "search":
+            print(json.dumps(get_search(sys.argv[3]), ensure_ascii=False, indent=1))
+        elif mode == "serial":
+            card = get_serial_by_url(sys.argv[3])
+            # demo print: keep stream URLs truncated — they are session links
+            for tr in card["translations"]:
+                for ep in tr["episodes"]:
+                    if ep["file"]:
+                        ep["file"] = ep["file"][:60] + "…"
+            print(json.dumps(card, ensure_ascii=False, indent=1))
+        return
+    port = int(os.environ.get("SEASONVAR_PORT", "8891"))
+    host = os.environ.get("SEASONVAR_HOST", "127.0.0.1")
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

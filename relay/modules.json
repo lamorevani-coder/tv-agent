@@ -12,6 +12,12 @@
     "controls": true
   },
   {
+    "id": "seasonvar", "engine": "seasonvar", "revision": 1, "min_api": 26,
+    "name": "SeasonVar — сериалы",
+    "description": "Каталог сериалов SeasonVar: обновления, поиск, выбор сезона, озвучки и серии. Вход в аккаунт выполняется на сервере; телевизор пароль не видит.",
+    "labels": ["Обновления", "Поиск", "Мои сериалы"]
+  },
+  {
     "id": "shelf.cinema", "engine": "shelf", "revision": 1, "min_api": 26,
     "name": "Кино и сериалы",
     "description": "Отдельный ряд онлайн-кинотеатров в EnterCord Home. Показывает только установленные приложения.",

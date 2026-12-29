@@ -50,11 +50,53 @@ Screenshots (ui.shot, agent 0.2.9+):
 Run:  .venv/bin/python relay.py --port 8765
 """
 import argparse, asyncio, base64, collections, hashlib, html, io, json, os, re, secrets, sys, time, uuid, zipfile
+import urllib.request as _urlreq
 from aiohttp import web
 from memory_gate import MemoryGate, error as memory_error
 from module_catalog import offer as module_offer
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+
+# SeasonVar catalog service (module "seasonvar", agent 0.4.1): a separate
+# server-side process holding the seasonvar.ru session (guest, or the
+# owner's Premium account once he connects it there). The relay proxies
+# seasonvar.* data commands to it; the TV never sees the site or cookies.
+SEASONVAR_URL = os.environ.get("SEASONVAR_URL", "http://seasonvar:8891")
+
+
+def seasonvar_api(path, params=None, timeout=30):
+    """One blocking GET to the SeasonVar service; returns parsed JSON or
+    raises. Runs in a thread via asyncio.to_thread at call sites."""
+    url = SEASONVAR_URL.rstrip("/") + path
+    if params:
+        url += "?" + "&".join(
+            "%s=%s" % (re_quote(k), re_quote(str(v)))
+            for k, v in params.items() if v is not None)
+    req = _urlreq.Request(url, headers={"User-Agent": "tv-relay-seasonvar/1"})
+    try:
+        with _urlreq.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:
+        # The service answers errors as JSON too (e.g. 403
+        # session_required for /api/resume as guest): surface its body
+        # instead of masking it as a transport failure.
+        body = getattr(e, "read", None)
+        if body is not None:
+            try:
+                data = json.loads(body().decode("utf-8", "replace"))
+                if isinstance(data, dict):
+                    data.setdefault("_status", getattr(e, "code", 502))
+                    return data
+            except Exception:
+                pass
+        raise
+
+
+def re_quote(s):
+    import urllib.parse as _up
+    return _up.quote(s, safe="")
+
+
 REGISTRY = os.path.join(BASE, "devices.json")
 GUESTS_FILE = os.path.join(BASE, "guests.json")
 
@@ -174,6 +216,9 @@ ACTION_SCOPES = {
     "ui.tree": "observe",
     "knowledge.read": "observe", "knowledge.finish": "observe",
     "home.status": "observe",
+    "seasonvar.status": "observe", "seasonvar.updates": "observe",
+    "seasonvar.search": "observe", "seasonvar.card": "observe",
+    "seasonvar.resume": "observe", "seasonvar.play": "media",
     "ui.shot": "screenshot", "screen.shot": "screenshot",
     "device.screenshot": "screenshot",
     "capsule.deliver": "capsule",
@@ -383,6 +428,10 @@ def build_profile(report):
         if isinstance(enabled, list) and "home" in enabled:
             actions += ["home.show", "home.move", "home.get_layout",
                         "home.set_layout", "home.request_role"]
+        if isinstance(enabled, list) and "seasonvar" in enabled:
+            actions += ["seasonvar.status", "seasonvar.updates",
+                        "seasonvar.search", "seasonvar.card",
+                        "seasonvar.play", "seasonvar.resume"]
     if "music" in streams:
         actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
                     "media.play_pause", "media.next", "media.prev"]
@@ -857,6 +906,106 @@ class Relay:
             return (web.json_response({"ok": False, "error": "device_disconnected"}, status=503),
                     "failed", "device_disconnected")
 
+    async def _execute_seasonvar(self, request, device, ws, action, args, body, send):
+        """seasonvar.* data commands are executed RELAY-side by the
+        SeasonVar catalog service (the TV module only renders screens and
+        keeps its own state; seasonvar.resume still goes to the device
+        because the resume state lives on the TV). Read commands
+        (status/updates/search/card) read a public catalog through the
+        service — they neither touch the TV nor its memory, so the
+        memory gate does not apply. seasonvar.play is a real device
+        mutation: the fresh direct file URL is resolved by the service
+        and then handed to the device as an ordinary media.play THROUGH
+        the memory gate, exactly like a caller-issued media.play."""
+        def done(payload, ok=True, error=None):
+            return (web.json_response(payload),
+                    "executed" if ok else "failed", error)
+        if action in ("seasonvar.enable", "seasonvar.disable"):
+            return done({"ok": False, "error": "module_error: owner_choice_required"},
+                        ok=False, error="module_error: owner_choice_required")
+        try:
+            if action == "seasonvar.status":
+                health = await asyncio.to_thread(
+                    seasonvar_api, "/api/health", None, 10)
+                caps = (self.registry.get(device) or {}).get("capabilities") or {}
+                active = caps.get("active_modules") or []
+                result = {
+                    "module": "seasonvar",
+                    "session": health.get("session", "guest"),
+                    "enabled": "seasonvar" in active,
+                    "service": "up"}
+                if health.get("premium_until"):
+                    result["premium_until"] = health["premium_until"]
+                return done({"ok": True, "result": result})
+            if action == "seasonvar.updates":
+                data = await asyncio.to_thread(seasonvar_api, "/api/updates")
+                return done({"ok": True, "result": {"items": data.get("items", [])}})
+            if action == "seasonvar.search":
+                q = str(args.get("q") or "").strip()
+                if not q:
+                    return done({"ok": False, "error": "q_required"},
+                                ok=False, error="q_required")
+                data = await asyncio.to_thread(seasonvar_api, "/api/search", {"q": q})
+                return done({"ok": True, "result": {"items": data.get("items", [])}})
+            if action == "seasonvar.card":
+                url = str(args.get("url") or "")
+                if not url:
+                    return done({"ok": False, "error": "url_required"},
+                                ok=False, error="url_required")
+                data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
+                return done({"ok": True, "result": {"serial": data.get("serial")}})
+            if action == "seasonvar.play":
+                url = str(args.get("url") or "")
+                if not url:
+                    return done({"ok": False, "error": "url_required"},
+                                ok=False, error="url_required")
+                data = await asyncio.to_thread(
+                    seasonvar_api, "/api/play",
+                    {"url": url, "translation": args.get("translation"),
+                     "episode": args.get("episode")}, 45)
+                play = data.get("play") or {}
+                file_url = play.get("file")
+                if not file_url:
+                    return done({"ok": False, "error": "seasonvar_unresolved"},
+                                ok=False, error="seasonvar_unresolved")
+                media_body = dict(body)
+                media_body["action"] = "media.play"
+                media_body["args"] = {"url": file_url}
+                if device in self.guarded:
+                    resp = await self.memory.handle(
+                        request, device, ws, media_body, send)
+                    try:
+                        payload = json.loads(resp.body or b"{}")
+                    except Exception:
+                        payload = {}
+                    ok = isinstance(payload, dict) and payload.get("ok") is True
+                    if ok and isinstance(payload.get("result"), dict):
+                        payload["result"] = dict(
+                            payload["result"], seasonvar={
+                                "title": play.get("title"),
+                                "serial_title": play.get("serial_title"),
+                                "translation": play.get("translation"),
+                                "session": play.get("session")})
+                        resp = web.json_response(payload)
+                    return (resp, "executed" if ok else "failed",
+                            None if ok else payload.get("error"))
+                reply = await send("media.play", {"url": file_url})
+                ok = isinstance(reply, dict) and reply.get("ok") is True
+                if ok and isinstance(reply.get("result"), dict):
+                    reply = dict(reply)
+                    reply["result"] = dict(reply["result"], seasonvar={
+                        "title": play.get("title"),
+                        "serial_title": play.get("serial_title"),
+                        "translation": play.get("translation"),
+                        "session": play.get("session")})
+                return done(reply, ok=ok,
+                            error=None if ok else (reply.get("error") if isinstance(reply, dict) else "agent_error"))
+            return done({"ok": False, "error": "unknown_action"},
+                        ok=False, error="unknown_action")
+        except Exception as e:
+            return done({"ok": False, "error": "seasonvar_unavailable: %s" % type(e).__name__},
+                        ok=False, error="seasonvar_unavailable")
+
     async def _execute_cmd(self, request, device, action, args, body, ttl_ms):
         """Run one command once; return (response, journal_status, error).
         No offline queue by design: an offline device is expired at once."""
@@ -870,6 +1019,9 @@ class Relay:
         override = (ttl_ms / 1000.0) if ttl_ms else None
         async def send(name, params):
             return await self.exchange(device, ws, name, params, timeout_override=override)
+        if action.startswith("seasonvar.") and action != "seasonvar.resume":
+            return await self._execute_seasonvar(
+                request, device, ws, action, args, body, send)
         try:
             if device in self.guarded:
                 resp = await self.memory.handle(request, device, ws, body, send)
@@ -1183,6 +1335,51 @@ class Relay:
         response.headers["Cache-Control"] = "private, no-store"
         return response
 
+    async def seasonvar_agent_handler(self, request):
+        """Device-token data door for the TV's own SeasonVar module UI
+        (same auth pattern as /agent/update.json): the module renders
+        catalog screens from the server-side service and never talks to
+        seasonvar.ru itself. kind in {status, updates, search, serial}."""
+        if not self._device_auth(request):
+            return web.json_response({"error": "unauthorized"}, status=401)
+        kind = request.match_info["kind"]
+        try:
+            if kind == "status":
+                data = await asyncio.to_thread(seasonvar_api, "/api/health", None, 10)
+                out = {"ok": True, "session": data.get("session", "guest")}
+                if data.get("premium_until"):
+                    out["premium_until"] = data["premium_until"]
+                return web.json_response(out)
+            if kind == "resume":
+                data = await asyncio.to_thread(seasonvar_api, "/api/resume")
+                if not data.get("ok"):
+                    return web.json_response(
+                        {"ok": False, "error": data.get("error", "session_required")},
+                        status=int(data.get("_status", 403)))
+                return web.json_response({"ok": True, "resume": data.get("resume")})
+            if kind == "updates":
+                data = await asyncio.to_thread(seasonvar_api, "/api/updates")
+                return web.json_response({"ok": True, "items": data.get("items", [])})
+            if kind == "search":
+                q = request.query.get("q", "").strip()
+                if not q:
+                    return web.json_response({"ok": False, "error": "q_required"}, status=400)
+                data = await asyncio.to_thread(seasonvar_api, "/api/search", {"q": q})
+                return web.json_response({"ok": True, "items": data.get("items", [])})
+            if kind == "serial":
+                url = request.query.get("url", "")
+                if not url:
+                    return web.json_response({"ok": False, "error": "url_required"}, status=400)
+                data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
+                return web.json_response({"ok": True, "serial": data.get("serial")})
+            raise web.HTTPNotFound()
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            return web.json_response(
+                {"ok": False, "error": "seasonvar_unavailable: %s" % type(e).__name__},
+                status=502)
+
     async def update_manifest_handler(self, request):
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
@@ -1362,6 +1559,7 @@ def make_app():
     app.router.add_get("/agent/update.json", r.update_manifest_handler)
     app.router.add_get("/agent/app.apk", r.update_apk_handler)
     app.router.add_get("/agent/home/winter/{name}", r.winter_handler)
+    app.router.add_get("/agent/seasonvar/{kind}", r.seasonvar_agent_handler)
     app.router.add_post("/agent/shot", r.agent_shot_handler)
     app.router.add_post("/agent/pair/request", r.pair_request_handler)
     app.router.add_post("/agent/pair/poll", r.pair_poll_handler)
