@@ -63,4 +63,30 @@ public final class SeasonvarClient {
     public static JSONObject resume(Context ctx) throws Exception {
         return get(ctx, "resume", null);
     }
+
+    /** Filter dictionaries of the site's own catalog filter (genres,
+     *  countries, years, sorts, origins) for the catalog screen. */
+    public static JSONObject filters(Context ctx) throws Exception {
+        return get(ctx, "filters", null);
+    }
+
+    /** One page of the filtered catalog. Null/empty parameters are
+     *  omitted; the service applies the site's own filter endpoint and
+     *  paginates the full list it returns. */
+    public static JSONObject catalog(Context ctx, String origin, String country,
+                                     Integer genre, Integer year, String sort,
+                                     int page) throws Exception {
+        StringBuilder q = new StringBuilder("?");
+        if (origin != null && !origin.isEmpty()) q.append("origin=").append(enc(origin)).append("&");
+        if (country != null && !country.isEmpty()) q.append("country=").append(enc(country)).append("&");
+        if (genre != null) q.append("genre=").append(genre).append("&");
+        if (year != null) q.append("year=").append(year).append("&");
+        if (sort != null && !sort.isEmpty()) q.append("sort=").append(enc(sort)).append("&");
+        q.append("page=").append(page);
+        return get(ctx, "catalog", q.toString());
+    }
+
+    private static String enc(String s) throws Exception {
+        return java.net.URLEncoder.encode(s, "UTF-8");
+    }
 }

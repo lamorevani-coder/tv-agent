@@ -52,6 +52,37 @@ public final class SeasonvarActivity extends Activity {
     private SharedPreferences prefs;
     private String session = "guest";
     private boolean inCard = false;
+    private boolean inFilters = false;
+    private boolean inResults = false;
+    // Catalog filter state (mirrors the site's own filter axes).
+    private String catOrigin = "all";
+    private String catCountry = null;
+    private Integer catGenre = null;
+    private String catGenreName = null;
+    private Integer catYear = null;
+    private String catSort = "added";
+    private JSONObject filtersCache = null;
+
+    private interface Picker { void pick(int i); }
+
+    private static String originLabel(String key) {
+        switch (key) {
+            case "russian": return "Российские";
+            case "foreign": return "Зарубежные";
+            default: return "Все сериалы";
+        }
+    }
+
+    private static String sortLabel(String key) {
+        switch (key) {
+            case "popularity": return "По популярности";
+            case "kinopoisk": return "По Кинопоиску";
+            case "imdb": return "По IMDb";
+            case "year": return "По году";
+            case "title": return "По названию";
+            default: return "По добавлению";
+        }
+    }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
@@ -130,6 +161,8 @@ public final class SeasonvarActivity extends Activity {
 
     @Override public void onBackPressed() {
         if (inCard) { inCard = false; showHome(); }
+        else if (inResults) { inResults = false; showCatalogFilters(); }
+        else if (inFilters) { inFilters = false; showHome(); }
         else super.onBackPressed();
     }
 
@@ -137,8 +170,11 @@ public final class SeasonvarActivity extends Activity {
 
     private void showHome() {
         inCard = false;
+        inFilters = false;
+        inResults = false;
         clear();
         button("Обновления сегодня", this::showUpdates);
+        button("Каталог сериалов", this::showCatalogFilters);
         button("Поиск сериала", this::showSearchDialog);
         button("Мои сериалы", this::showMySeries);
         JSONObject resume = SeasonvarModule.resumeState(prefs);
@@ -227,6 +263,177 @@ public final class SeasonvarActivity extends Activity {
                 runOnUiThread(() -> { busy("Поиск не удался."); toast("SeasonVar недоступен"); });
             }
         });
+    }
+
+    // ------------------------------------------------------------ catalog
+    private void pickDialog(String title, String[] labels, Picker onPick) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels, (d, w) -> onPick.pick(w))
+                .setNegativeButton("Отмена", null)
+                .show();
+    }
+
+    /** Genre list fallback: mirrors the site's genre select, used only
+     *  when the service's /api/filters cannot be reached. */
+    private JSONArray fallbackGenres() {
+        Object[][] g = {
+                {19, "Discovery&BBC"}, {1, "анимационные"}, {18, "аниме"},
+                {5, "боевики"}, {6, "детективы"}, {13, "документальные"},
+                {8, "драмы"}, {14, "исторические"}, {17, "комедия"},
+                {9, "криминальные"}, {4, "мелодрамы"}, {15, "мистические"},
+                {10, "отечественные"}, {11, "приключения"}, {20, "реалити-шоу"},
+                {12, "семейные"}, {21, "театр"}, {16, "триллеры"},
+                {7, "ужасы"}, {2, "фантастические"}, {3, "фэнтези"}};
+        JSONArray out = new JSONArray();
+        try {
+            for (Object[] row : g)
+                out.put(new JSONObject().put("id", row[0]).put("name", row[1]));
+        } catch (Exception ignored) { }
+        return out;
+    }
+
+    private void ensureFilters(Runnable ready) {
+        if (filtersCache != null) { ready.run(); return; }
+        io.execute(() -> {
+            JSONObject f = null;
+            try { f = SeasonvarClient.filters(this).optJSONObject("filters"); }
+            catch (Exception ignored) { }
+            final JSONObject ff = f;
+            runOnUiThread(() -> { filtersCache = ff; ready.run(); });
+        });
+    }
+
+    private void showCatalogFilters() {
+        inFilters = true;
+        inResults = false;
+        inCard = false;
+        clear();
+        label("Каталог — фильтры", 20, 0xffffffff);
+        button("Происхождение: " + originLabel(catOrigin), () ->
+                pickDialog("Происхождение",
+                        new String[]{"Все сериалы", "Российские", "Зарубежные"},
+                        i -> {
+                            catOrigin = new String[]{"all", "russian", "foreign"}[i];
+                            if ("russian".equals(catOrigin)) catCountry = null;
+                            showCatalogFilters();
+                        }));
+        button("Жанр: " + (catGenreName == null ? "Любой" : catGenreName), () ->
+                ensureFilters(() -> {
+                    JSONArray genres = filtersCache != null
+                            ? filtersCache.optJSONArray("genres") : null;
+                    if (genres == null) genres = fallbackGenres();
+                    String[] labels = new String[genres.length() + 1];
+                    labels[0] = "Любой жанр";
+                    for (int i = 0; i < genres.length(); i++)
+                        labels[i + 1] = genres.optJSONObject(i) == null ? ""
+                                : genres.optJSONObject(i).optString("name", "");
+                    final JSONArray fg = genres;
+                    pickDialog("Жанр", labels, i -> {
+                        if (i == 0) { catGenre = null; catGenreName = null; }
+                        else {
+                            JSONObject g = fg.optJSONObject(i - 1);
+                            catGenre = g == null ? null : g.optInt("id");
+                            catGenreName = g == null ? null : g.optString("name", null);
+                        }
+                        showCatalogFilters();
+                    });
+                }));
+        button("Год: " + (catYear == null ? "Любой" : String.valueOf(catYear)), () -> {
+            java.util.List<String> ys = new java.util.ArrayList<>();
+            ys.add("Любой год");
+            for (int y = 2027; y >= 1949; y--) ys.add(String.valueOf(y));
+            pickDialog("Год", ys.toArray(new String[0]), i -> {
+                catYear = i == 0 ? null : Integer.valueOf(ys.get(i));
+                showCatalogFilters();
+            });
+        });
+        if (!"russian".equals(catOrigin)) {
+            button("Страна: " + (catCountry == null ? "Любая" : catCountry), () ->
+                    ensureFilters(() -> {
+                        JSONArray countries = filtersCache != null
+                                ? filtersCache.optJSONArray("countries") : null;
+                        if (countries == null) {
+                            toast("Справочник стран недоступен");
+                            return;
+                        }
+                        String[] labels = new String[countries.length() + 1];
+                        labels[0] = "Любая страна";
+                        for (int i = 0; i < countries.length(); i++)
+                            labels[i + 1] = countries.optString(i, "");
+                        final JSONArray fc = countries;
+                        pickDialog("Страна", labels, i -> {
+                            catCountry = i == 0 ? null : fc.optString(i - 1, null);
+                            showCatalogFilters();
+                        });
+                    }));
+        }
+        button("Сортировка: " + sortLabel(catSort), () ->
+                pickDialog("Сортировка",
+                        new String[]{"По добавлению", "По популярности", "По Кинопоиску",
+                                "По IMDb", "По году", "По названию"},
+                        i -> {
+                            catSort = new String[]{"added", "popularity", "kinopoisk",
+                                    "imdb", "year", "title"}[i];
+                            showCatalogFilters();
+                        }));
+        button("Показать", () -> runCatalog(1));
+        if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
+    }
+
+    private String catalogSummary() {
+        StringBuilder s = new StringBuilder(originLabel(catOrigin));
+        if (catGenreName != null) s.append(" · ").append(catGenreName);
+        if (catYear != null) s.append(" · ").append(catYear);
+        if (catCountry != null) s.append(" · ").append(catCountry);
+        s.append(" · ").append(sortLabel(catSort));
+        return s.toString();
+    }
+
+    private void runCatalog(int page) {
+        busy("Загружаю каталог…");
+        final String origin = catOrigin, country = catCountry, sort = catSort;
+        final Integer genre = catGenre, year = catYear;
+        io.execute(() -> {
+            try {
+                JSONObject cat = SeasonvarClient.catalog(
+                        this, origin, country, genre, year, sort, page)
+                        .optJSONObject("catalog");
+                if (cat == null) throw new Exception("empty");
+                runOnUiThread(() -> showCatalogResults(cat));
+            } catch (Exception e) {
+                runOnUiThread(() -> { busy("Каталог не загрузился."); toast("SeasonVar недоступен"); });
+            }
+        });
+    }
+
+    private void showCatalogResults(JSONObject cat) {
+        inResults = true;
+        inFilters = false;
+        clear();
+        int total = cat.optInt("total", 0);
+        int page = cat.optInt("page", 1);
+        int pages = cat.optInt("pages", 1);
+        label("Каталог: " + catalogSummary(), 19, 0xffffffff);
+        label("Всего: " + total + " · страница " + page + " из " + pages, 14, 0xffcbd6ee);
+        JSONArray items = cat.optJSONArray("items");
+        Button firstItem = null;
+        if (items == null || items.length() == 0) {
+            label("По этим фильтрам ничего нет.", 15, 0xffcbd6ee);
+        } else {
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject it = items.optJSONObject(i);
+                if (it == null) continue;
+                String url = it.optString("url", "");
+                Button b = button(it.optString("title", url), () -> openSerial(url));
+                if (firstItem == null) firstItem = b;
+            }
+        }
+        if (page > 1) button("← Предыдущая страница", () -> runCatalog(page - 1));
+        if (page < pages) button("Следующая страница →", () -> runCatalog(page + 1));
+        button("Изменить фильтры", this::showCatalogFilters);
+        if (firstItem != null) firstItem.requestFocus();
+        else if (content.getChildCount() > 0) content.getChildAt(0).requestFocus();
     }
 
     private JSONArray mySeries() {
