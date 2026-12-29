@@ -178,26 +178,44 @@ def get_search(query):
 
 
 # ----------------------------------------------------------------- serial
-def _decode_playerjs_file(field):
-    """Decode the `file` obfuscation the site's own Playerjs uses.
+def _decode_playerjs_files(field):
+    """Decode the `file` obfuscation the site's own Playerjs uses and
+    return the LIST of source URLs it carries.
 
     '#2' prefix, then base64 chunks separated by '//'; chunks that decode
     to 'ololo' are decoys. Concatenated real chunks base64-decode to the
-    direct file URL. Verified live 2026-12-29.
+    direct file URL(s). Verified live 2026-12-29.
+
+    Playerjs failover syntax: one field can carry several sources joined
+    by " or " ("<primary> or <mirror>"); the browser player tries them
+    in order. Returning the concatenation as one URL (the old behaviour)
+    yields a malformed URI containing spaces -- the TV player died with
+    media_error what=1 extra=-2147483648 (verified live 2026-12-29 on
+    "Svyashennaya dragotcennost" ep.1 FullHD under a Premium session:
+    "https://data-fhd.11cdn.org/...mp4 or //data11-cdn.11cdn.org/...mp4").
     """
     if not field:
-        return None
+        return []
     if not field.startswith("#2"):
-        return _abs_url(field)  # plain URL already
-    # Verified live 2026-12-29 on real playlists: the payload is one base64
-    # string; the decoy chunk "b2xvbG8=" (base64 of "ololo") is glued into
-    # it, and "//" marks the glue points. Removing both restores the
-    # continuous base64, which decodes to the direct mp4 URL.
-    cleaned = field[2:].replace("//", "").replace("b2xvbG8=", "")
-    try:
-        return _abs_url(base64.b64decode(cleaned).decode("utf-8", "replace"))
-    except Exception:
-        return None
+        decoded = field  # plain URL(s) already
+    else:
+        cleaned = field[2:].replace("//", "").replace("b2xvbG8=", "")
+        try:
+            decoded = base64.b64decode(cleaned).decode("utf-8", "replace")
+        except Exception:
+            return []
+    out = []
+    for part in decoded.split(" or "):
+        part = part.strip()
+        if part:
+            out.append(_abs_url(part))
+    return out
+
+
+def _decode_playerjs_file(field):
+    """First source URL of the field (display/back-compat)."""
+    files = _decode_playerjs_files(field)
+    return files[0] if files else None
 
 
 def _abs_url(u):
@@ -243,6 +261,7 @@ def _fetch_serial(url):
                     "id": ep.get("id"),
                     "title": re.sub(r"<[^>]+>", " ", ep.get("title", "")).strip(),
                     "file": _decode_playerjs_file(ep.get("file", "")),
+                    "files": _decode_playerjs_files(ep.get("file", "")),
                     "subtitle": ep.get("subtitle") or None,
                 })
             translations.append({
@@ -265,6 +284,24 @@ def _fetch_serial(url):
 def get_serial_by_url(url):
     slug = re.sub(r"[^A-Za-z0-9_.-]", "_", url.rsplit("/", 1)[-1])
     return cached("serial_" + slug + ".json", CACHE_TTL, lambda: _fetch_serial(url))
+
+
+_plain_opener = urllib.request.build_opener()
+_plain_opener.addheaders = [("User-Agent", UA)]
+
+
+def _probe_ok(url, timeout=6):
+    """Mimic the TV: a plain cookie-less Range request. Some seasonvar
+    CDN hosts are unreachable from some networks (data-fhd.11cdn.org
+    hangs the TCP connect from rs8000 yet answers 200 from a6,
+    verified 2026-12-29) -- Playerjs fails over to the next source
+    in that case; get_play does the same."""
+    try:
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-0"})
+        with _plain_opener.open(req, timeout=timeout) as r:
+            return r.status in (200, 206)
+    except Exception:
+        return False
 
 
 def get_play(url, translation=None, episode=None):
@@ -304,10 +341,19 @@ def get_play(url, translation=None, episode=None):
                 ep = None
     if ep is None:
         ep = episodes[0]
-    if not ep.get("file"):
+    candidates = ep.get("files") or ([ep["file"]] if ep.get("file") else [])
+    if not candidates:
         raise ValueError("episode_file_unresolved")
+    file_chosen, file_idx = candidates[0], 0
+    if len(candidates) > 1:
+        for i, cand in enumerate(candidates):
+            if _probe_ok(cand):
+                file_chosen, file_idx = cand, i
+                break
     return {
-        "file": ep["file"],
+        "file": file_chosen,
+        "source_count": len(candidates),
+        "source_chosen": file_idx,
         "title": ep.get("title"),
         "subtitle": ep.get("subtitle"),
         "episode_id": ep.get("id"),
