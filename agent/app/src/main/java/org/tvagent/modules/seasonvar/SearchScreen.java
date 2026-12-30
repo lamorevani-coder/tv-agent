@@ -51,6 +51,7 @@ public class SearchScreen extends LinearLayout {
     private final TextView status;
     private final TextView retryButton;
     private final FocusGrid grid;
+    private final FocusLine focusLine;
     private final List<View> specialKeys = new ArrayList<>();
     private View firstKey;
     private View findKey;
@@ -127,14 +128,22 @@ public class SearchScreen extends LinearLayout {
             if (data == null) return false;
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
-                @Override public void onContinue(JSONObject t, JSONObject p) { openTile(t); }
+                @Override public void onContinue(JSONObject t, JSONObject p) {
+                    if (p != null && p.optInt("episode", 0) > 0)
+                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                                p.optString("translation", ""));
+                    else openTile(t);
+                }
                 @Override public void onChanged() { }
             });
             return true;
         });
+        focusLine = new FocusLine(ctx);
+        grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
         LayoutParams gridLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
         gridLp.topMargin = Theme.dp(ctx, 8);
         addView(grid, gridLp);
+        addView(focusLine);
 
         TextView hint = new TextView(ctx);
         hint.setText("OK — ввести букву · «Найти» — поиск · долгое OK на плитке — меню");

@@ -44,6 +44,7 @@ public class HomeScreen extends LinearLayout {
     private final LinearLayout mySection;
     private final List<View> chips = new ArrayList<>();
     private final List<FocusGrid> shelves = new ArrayList<>();
+    private final FocusLine focusLine;
     private FocusGrid updatesShelf;
     private int lastChip = 0;
     private int updatesGeneration = 0;
@@ -65,6 +66,8 @@ public class HomeScreen extends LinearLayout {
         addChip(chipRow, "Каталог", host::goCatalog);
         addChip(chipRow, "Поиск", host::goSearch);
         addChip(chipRow, "Мои сериалы", host::goMySeries);
+        addChip(chipRow, "Мои обновления", host::goMyUpdates);
+        addChip(chipRow, "Топ", host::goTop);
         addChip(chipRow, "Обновления", this::focusUpdates);
         addView(chipRow);
 
@@ -91,6 +94,11 @@ public class HomeScreen extends LinearLayout {
         scroller.addView(body, new ScrollView.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         addView(scroller, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Focus line (0.4.7): fixed bottom zone under the shelves,
+        // summarizing the focused tile from its already-loaded data.
+        focusLine = new FocusLine(ctx);
+        addView(focusLine);
 
         refresh();
     }
@@ -223,12 +231,18 @@ public class HomeScreen extends LinearLayout {
             if (data == null) return false;
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
-                @Override public void onContinue(JSONObject t, JSONObject p) { openTile(t); }
+                @Override public void onContinue(JSONObject t, JSONObject p) {
+                    if (p != null && p.optInt("episode", 0) > 0)
+                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                                p.optString("translation", ""));
+                    else openTile(t);
+                }
                 @Override public void onChanged() { refresh(); }
             });
             return true;
         });
         shelf.setOnTileFocusListener((tile, data, index) -> {
+            focusLine.show(data);
             scroller.post(() -> scroller.smoothScrollTo(0,
                     Math.max(0, section.getTop() - Theme.dp(getContext(), 8))));
             // Keep the focused tile fully inside the horizontal strip:
@@ -249,9 +263,21 @@ public class HomeScreen extends LinearLayout {
         });
     }
 
+    /** Deep links (0.4.7, Kimi wave 1 #3): a «Продолжить» tile (it
+     *  carries its own episode+translation) and an «Обновления
+     *  сегодня» tile (its feed title names the episode) open the
+     *  card ON that episode; anything else opens the serial plainly. */
     private void openTile(JSONObject data) {
         String url = data == null ? "" : data.optString("url", "");
-        if (url.isEmpty()) host.toast("Нет ссылки на сериал");
+        if (url.isEmpty()) { host.toast("Нет ссылки на сериал"); return; }
+        int episode = data.optInt("episode", 0);
+        if (episode > 0) {
+            String tr = data.optString("translation", "");
+            host.openSerial(url, episode, tr.isEmpty() ? null : tr);
+            return;
+        }
+        int fromTitle = MyUpdatesScreen.episodeFromTitle(data.optString("title", ""));
+        if (fromTitle > 0) host.openSerial(url, fromTitle, null);
         else host.openSerial(url);
     }
 

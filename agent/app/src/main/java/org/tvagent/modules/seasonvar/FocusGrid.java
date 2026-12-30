@@ -329,6 +329,18 @@ public class FocusGrid extends ScrollView {
         nearBottomListener.onNearBottom();
     }
 
+    /** Re-arm the near-bottom signal after a FAILED page load (0.4.7).
+     *  Before this, the signal fired once per tile count and the flag
+     *  was set before the listener ran: one network error on page N
+     *  left the rest of the catalog unreachable until the filters
+     *  changed (Kimi audit, found independently twice). Re-arming
+     *  cannot loop on its own — the signal refires only on the next
+     *  focus move inside the last row or DPAD_DOWN at the last row,
+     *  i.e. on a fresh viewer gesture. */
+    public void rearmNearBottom() {
+        nearBottomFiredForCount = -1;
+    }
+
     private void scrollToTile(TileView tile) {
         int y = tile.getTop() - Theme.dp(getContext(), 12);
         if (y < 0) y = 0;

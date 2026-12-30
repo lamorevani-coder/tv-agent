@@ -84,6 +84,13 @@ public final class MediaModule implements TvModule {
                     play.putStringArrayListExtra("next_titles", stringList(args, "next_titles"));
                     play.putStringArrayListExtra("next_keys", stringList(args, "next_keys"));
                 }
+                // Fresh-resolve URLs for the queue (0.4.7): parallel to
+                // next_urls/next_keys; the player GETs the entry at
+                // transition time instead of trusting a URL resolved
+                // when the current episode started (secureMark rotates).
+                java.util.ArrayList<String> nResolve = stringList(args, "next_resolve_urls");
+                if (!nResolve.isEmpty())
+                    play.putStringArrayListExtra("next_resolve_urls", nResolve);
                 if (args.has("next_final"))
                     play.putExtra("next_final", args.optBoolean("next_final", false));
                 app.startActivity(play);

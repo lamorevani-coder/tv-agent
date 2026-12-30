@@ -99,6 +99,30 @@ import org.tvagent.modules.media.MediaModule;
  *     immediately; with no next episode the player says so honestly
  *     («Это последняя серия») instead of inventing one.
  *
+ *  0.4.7 — what the Kimi audit proved against 0.4.6, and the fixes:
+ *   - Next-episode URLs were resolved when the CURRENT episode
+ *     started and went stale during it (the site's secureMark
+ *     rotates; the service itself resolves play fresh for this
+ *     reason). Callers may now pass a parallel "next_resolve_urls"
+ *     list: at transition time the player GETs that URL (device
+ *     token header, one retry) and plays the file from the JSON
+ *     answer ("play.file" or "file"); the baked next_urls entry is
+ *     only the fallback when the resolve fails, and with neither the
+ *     end panel stays open with an honest error and an OK retry —
+ *     the player no longer closes on a dead next link.
+ *   - play() no longer calls video.start() up front: VideoView
+ *     remembered the PLAYING target state, so under the resume
+ *     choice panel the video was already running while the viewer
+ *     read it. Playback now starts only in onPrepared (no-choice
+ *     branch) or from confirmResumeChoice().
+ *   - Discrete MEDIA_PLAY / MEDIA_PAUSE are idempotent (they were
+ *     folded into the toggle: PLAY on a playing video paused it);
+ *     only PLAY_PAUSE, OK, Enter and Space toggle. Session seek
+ *     callbacks respect the choice/end panels like key events do.
+ *   - A seek no longer marks the play finished via the 95% rule
+ *     (PlayerProgressStore.saveSeek): a stray rewind into the last
+ *     5% used to wipe the resume point as "watched".
+ *
  *  Playback outcomes are reported to the relay as WS events through
  *  the static bridge to AgentService (same pattern as
  *  AgentService.updaterInstance): media_started (scheme+host only —
@@ -150,9 +174,27 @@ public class PlayerActivity extends Activity {
     private boolean endPanelActive;
     private long countdownLeftS;
     private boolean countdownCancelled;
-    private final java.util.ArrayDeque<String> nextUrls = new java.util.ArrayDeque<>();
-    private final java.util.ArrayDeque<String> nextTitles = new java.util.ArrayDeque<>();
-    private final java.util.ArrayDeque<String> nextKeys = new java.util.ArrayDeque<>();
+    /** One queued next episode (0.4.7): a fresh-resolve URL to GET at
+     *  transition time and/or a baked direct file URL as fallback. */
+    private static final class NextItem {
+        final String resolveUrl;
+        final String bakedUrl;
+        final String title;
+        final String key;
+
+        NextItem(String resolveUrl, String bakedUrl, String title, String key) {
+            this.resolveUrl = resolveUrl == null ? "" : resolveUrl;
+            this.bakedUrl = bakedUrl == null ? "" : bakedUrl;
+            this.title = title == null ? "" : title;
+            this.key = key == null ? "" : key;
+        }
+    }
+
+    private final java.util.ArrayDeque<NextItem> nextQueue = new java.util.ArrayDeque<>();
+    /** The item whose transition is being resolved / failed (0.4.7). */
+    private NextItem pendingNext;
+    private boolean resolvingNext;
+    private boolean resolveError;
     /** The last queued episode is the serial's final one; with an
      *  empty queue, the current episode is final. */
     private boolean nextFinal;
@@ -321,7 +363,7 @@ public class PlayerActivity extends Activity {
             publishState();
             // Next episode (0.4.6): offer it with an auto-advance
             // countdown instead of dropping the viewer on the card.
-            if (!nextUrls.isEmpty()) {
+            if (!nextQueue.isEmpty()) {
                 enterEndPanel();
             } else if (nextFinal) {
                 flashBadge("Это последняя серия");
@@ -357,24 +399,29 @@ public class PlayerActivity extends Activity {
         if (progressKey == null) progressKey = "";
         startPositionMs = intent.getLongExtra("start_position_ms", 0);
         if (startPositionMs < 0) startPositionMs = 0;
-        // Next-episode queue (0.4.6).
-        nextUrls.clear();
-        nextTitles.clear();
-        nextKeys.clear();
+        // Next-episode queue (0.4.6; resolve URLs added 0.4.7). The
+        // queue is the union of both lists: an entry exists when it
+        // has a baked URL or a resolve URL at its index.
+        nextQueue.clear();
+        pendingNext = null;
+        resolvingNext = false;
+        resolveError = false;
         nextFinal = intent.getBooleanExtra("next_final", false);
         java.util.ArrayList<String> qUrls = intent.getStringArrayListExtra("next_urls");
         java.util.ArrayList<String> qTitles = intent.getStringArrayListExtra("next_titles");
         java.util.ArrayList<String> qKeys = intent.getStringArrayListExtra("next_keys");
-        if (qUrls != null) {
-            for (int i = 0; i < qUrls.size(); i++) {
-                String u = qUrls.get(i);
-                if (u == null || u.isEmpty()) continue;
-                nextUrls.add(u);
-                nextTitles.add(qTitles != null && i < qTitles.size() && qTitles.get(i) != null
-                        ? qTitles.get(i) : "");
-                nextKeys.add(qKeys != null && i < qKeys.size() && qKeys.get(i) != null
-                        ? qKeys.get(i) : "");
-            }
+        java.util.ArrayList<String> qResolve = intent.getStringArrayListExtra("next_resolve_urls");
+        int qn = 0;
+        if (qUrls != null) qn = Math.max(qn, qUrls.size());
+        if (qResolve != null) qn = Math.max(qn, qResolve.size());
+        for (int i = 0; i < qn; i++) {
+            String baked = qUrls != null && i < qUrls.size() ? qUrls.get(i) : null;
+            String resolve = qResolve != null && i < qResolve.size() ? qResolve.get(i) : null;
+            if ((baked == null || baked.isEmpty()) && (resolve == null || resolve.isEmpty()))
+                continue;
+            nextQueue.add(new NextItem(resolve, baked,
+                    qTitles != null && i < qTitles.size() ? qTitles.get(i) : null,
+                    qKeys != null && i < qKeys.size() ? qKeys.get(i) : null));
         }
         // Self-resume (0.4.6): a caller that passes only a
         // progress_key (the relay's seasonvar.play did exactly that)
@@ -392,11 +439,27 @@ public class PlayerActivity extends Activity {
         progressSavedOnExit = false;
         choosing = false;
         endPanelActive = false;
+        resetOverlays();
         if (spinner != null) spinner.setVisibility(View.VISIBLE);
         setOsdVisible(false);
         requestFocus();
         video.setVideoURI(Uri.parse(url));
-        video.start();
+        // No video.start() here (0.4.7): VideoView would remember the
+        // PLAYING target state and already be running under the
+        // resume-choice panel. onPrepared decides: choice first, or
+        // start — never both.
+    }
+
+    /** Hide every overlay and stop the countdown (0.4.7): a fresh
+     *  play() (onNewIntent over an open panel) must not leave the old
+     *  panel visible with its state flags already reset — in 0.4.6
+     *  the flags went false while the views stayed VISIBLE. */
+    private void resetOverlays() {
+        ui.removeCallbacks(countdownTick);
+        countdownCancelled = false;
+        if (choicePanel != null) choicePanel.setVisibility(View.GONE);
+        if (endPanel != null) endPanel.setVisibility(View.GONE);
+        if (centerBadge != null) centerBadge.setVisibility(View.GONE);
     }
 
     // ------------------------------------------------------------ OSD
@@ -572,11 +635,18 @@ public class PlayerActivity extends Activity {
                     progressSavedOnExit = true;
                     finish();
                 }
-                @Override public void onFastForward() { seekBy(SEEK_MEDIA_KEY_MS); }
-                @Override public void onRewind() { seekBy(-SEEK_MEDIA_KEY_MS); }
+                @Override public void onFastForward() { sessionSeek(SEEK_MEDIA_KEY_MS); }
+                @Override public void onRewind() { sessionSeek(-SEEK_MEDIA_KEY_MS); }
                 @Override public void onSeekTo(long pos) {
+                    // Session seeks go through the same panel gate as
+                    // key events (0.4.7): while choosing they are
+                    // dropped; over the end panel they only cancel the
+                    // countdown — 0.4.6 let them seek a finished video
+                    // under a still-running countdown.
+                    if (choosing) return;
+                    if (endPanelActive) { cancelCountdown(); return; }
                     try { video.seekTo((int) Math.max(0, pos)); } catch (Exception ignored) { }
-                    saveProgress();
+                    saveSeekPosition();
                     showOsd();
                     publishState();
                 }
@@ -619,9 +689,28 @@ public class PlayerActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
+    /** Session-path seek with the panel gate applied (0.4.7). */
+    private void sessionSeek(long deltaMs) {
+        if (choosing) return;
+        if (endPanelActive) { cancelCountdown(); return; }
+        seekBy(deltaMs);
+    }
+
+    /** Cancel the end-panel countdown from any input path (0.4.7). */
+    private void cancelCountdown() {
+        if (!endPanelActive || countdownCancelled) return;
+        countdownCancelled = true;
+        ui.removeCallbacks(countdownTick);
+        if (!resolveError) updateEndPanel();
+    }
+
     private void resumePlayback() {
         if (choosing) { choiceOnContinue = true; confirmResumeChoice(); return; }
-        if (endPanelActive) { goNext(); return; }
+        if (endPanelActive) {
+            if (resolveError) retryPendingNext();
+            else goNext();
+            return;
+        }
         try { video.start(); } catch (IllegalStateException ignored) { }
         showOsd();
         publishState();
@@ -679,7 +768,8 @@ public class PlayerActivity extends Activity {
     }
 
     private void updateEndPanel() {
-        String nextTitle = nextTitles.peek();
+        NextItem next = nextQueue.peek();
+        String nextTitle = next == null ? "" : next.title;
         endText.setText("Следующая серия" + (nextTitle == null || nextTitle.isEmpty()
                 ? "" : ":\n" + nextTitle));
         endHint.setText(countdownCancelled
@@ -690,22 +780,119 @@ public class PlayerActivity extends Activity {
 
     /** Switch to the queued next episode in place. The finished /
      *  skipped episode's record was already written by the caller of
-     *  this method (completion handler or saveProgress). */
+     *  this method (completion handler or saveProgress). With a
+     *  resolve URL the file is fetched FRESH first (0.4.7); the baked
+     *  URL is only the fallback when the resolve fails twice. */
     private void goNext() {
-        if (nextUrls.isEmpty()) return;
+        if (nextQueue.isEmpty() || resolvingNext) return;
         ui.removeCallbacks(countdownTick);
         endPanelActive = false;
         endPanel.setVisibility(View.GONE);
-        String u = nextUrls.poll();
-        String t = nextTitles.isEmpty() ? "" : nextTitles.poll();
-        String k = nextKeys.isEmpty() ? "" : nextKeys.poll();
-        currentUrl = u;
-        title = t != null ? t : "";
-        progressKey = k != null ? k : "";
-        if (nextUrls.isEmpty()) {
-            // The episode now starting is the last queued one:
-            // nextFinal already says whether it is the serial's last.
+        startTransition(nextQueue.poll());
+    }
+
+    private void startTransition(NextItem item) {
+        pendingNext = item;
+        if (!item.resolveUrl.isEmpty()) {
+            resolvingNext = true;
+            if (spinner != null) spinner.setVisibility(View.VISIBLE);
+            try { if (video.isPlaying()) video.pause(); }
+            catch (IllegalStateException ignored) { }
+            resolveNext(item, 1);
+        } else {
+            startNext(item, item.bakedUrl);
         }
+    }
+
+    /** One fresh-resolve attempt; on failure exactly one retry, then
+     *  the baked URL, then the honest error panel (0.4.7). */
+    private void resolveNext(final NextItem item, final int attempt) {
+        new Thread(() -> {
+            final String file = fetchResolve(item.resolveUrl);
+            ui.post(() -> {
+                if (isFinishing()) return;
+                if (file != null && !file.isEmpty()) {
+                    resolvingNext = false;
+                    startNext(item, file);
+                } else if (attempt < 2) {
+                    resolveNext(item, attempt + 1);
+                } else if (!item.bakedUrl.isEmpty()) {
+                    resolvingNext = false;
+                    startNext(item, item.bakedUrl);
+                } else {
+                    resolvingNext = false;
+                    if (spinner != null) spinner.setVisibility(View.GONE);
+                    enterResolveErrorPanel(item);
+                }
+            });
+        }, "player-next-resolve").start();
+    }
+
+    /** GET a caller-supplied resolve URL and return the fresh file
+     *  URL from its JSON ("play.file" or "file"), or null. The device
+     *  token rides along: the relay's device doors require it. */
+    private String fetchResolve(String resolveUrl) {
+        java.net.HttpURLConnection conn = null;
+        try {
+            conn = (java.net.HttpURLConnection)
+                    new java.net.URL(resolveUrl).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(10000);
+            conn.setRequestMethod("GET");
+            try {
+                String token = Prefs.load(this).token;
+                if (token != null && !token.isEmpty())
+                    conn.setRequestProperty("X-Device-Token", token);
+            } catch (Exception ignored) { }
+            if (conn.getResponseCode() != 200) return null;
+            java.io.InputStream in = conn.getInputStream();
+            java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            while ((n = in.read(chunk)) > 0) buf.write(chunk, 0, n);
+            JSONObject data = new JSONObject(buf.toString("UTF-8"));
+            if (!data.optBoolean("ok", true)) return null;
+            JSONObject play = data.optJSONObject("play");
+            String file = play != null ? play.optString("file", "")
+                    : data.optString("file", "");
+            if (file.startsWith("//")) file = "https:" + file;
+            return file.isEmpty() ? null : file;
+        } catch (Exception e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** The resolve failed and no baked URL exists: keep the end panel
+     *  open with the honest error; OK retries the resolve, Back
+     *  leaves (0.4.7 — 0.4.6 just closed the player on a dead link). */
+    private void enterResolveErrorPanel(NextItem item) {
+        pendingNext = item;
+        resolveError = true;
+        endPanelActive = true;
+        countdownCancelled = true;
+        endText.setText("Не удалось получить следующую серию");
+        endHint.setText("OK — попробовать снова · Back — выйти");
+        endPanel.setVisibility(View.VISIBLE);
+        publishState();
+    }
+
+    /** OK on the resolve-error panel: run the same transition again. */
+    private void retryPendingNext() {
+        if (pendingNext == null) return;
+        resolveError = false;
+        endPanelActive = false;
+        endPanel.setVisibility(View.GONE);
+        startTransition(pendingNext);
+    }
+
+    /** Actually switch the video to the (fresh or baked) next file. */
+    private void startNext(NextItem item, String fileUrl) {
+        pendingNext = null;
+        currentUrl = fileUrl;
+        title = item.title;
+        progressKey = item.key;
         startPositionMs = 0;
         // The next episode may have its own saved point: apply it
         // silently (no choice panel mid-binge).
@@ -721,7 +908,7 @@ public class PlayerActivity extends Activity {
         progressSavedOnExit = false;
         if (spinner != null) spinner.setVisibility(View.VISIBLE);
         setOsdVisible(false);
-        video.setVideoURI(Uri.parse(u));
+        video.setVideoURI(Uri.parse(fileUrl));
         video.start();
         publishState();
     }
@@ -729,9 +916,13 @@ public class PlayerActivity extends Activity {
     /** Media Next / OSD next: immediate switch, or an honest notice
      *  when there is no next episode. */
     private void skipToNext() {
-        if (choosing) return;
-        if (endPanelActive) { goNext(); return; }
-        if (!nextUrls.isEmpty()) {
+        if (choosing || resolvingNext) return;
+        if (endPanelActive) {
+            if (resolveError) retryPendingNext();
+            else goNext();
+            return;
+        }
+        if (!nextQueue.isEmpty()) {
             saveProgress();
             goNext();
         } else if (nextFinal) {
@@ -767,9 +958,14 @@ public class PlayerActivity extends Activity {
         a.ui.post(() -> {
             switch (keycode) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-                case KeyEvent.KEYCODE_MEDIA_PLAY:
-                case KeyEvent.KEYCODE_MEDIA_PAUSE:
                     a.togglePlayPause();
+                    break;
+                // Idempotent discrete keys (0.4.7), as in the key path.
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                    a.resumePlayback();
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                    a.pausePlayback();
                     break;
                 case KeyEvent.KEYCODE_MEDIA_NEXT:
                     a.skipToNext();
@@ -885,7 +1081,8 @@ public class PlayerActivity extends Activity {
             }
         }
         // Next-episode panel (0.4.6): OK goes now, Back leaves, any
-        // other key cancels the auto-advance countdown only.
+        // other key cancels the auto-advance countdown only. On the
+        // resolve-error panel (0.4.7) OK retries the resolve instead.
         if (endPanelActive) {
             if (!down || event.getRepeatCount() > 0) return true;
             switch (code) {
@@ -895,11 +1092,13 @@ public class PlayerActivity extends Activity {
                 case KeyEvent.KEYCODE_MEDIA_PLAY:
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
                 case KeyEvent.KEYCODE_MEDIA_NEXT:
-                    goNext();
+                    if (resolveError) retryPendingNext();
+                    else goNext();
                     return true;
                 case KeyEvent.KEYCODE_BACK:
                     ui.removeCallbacks(countdownTick);
                     endPanelActive = false;
+                    resolveError = false;
                     endPanel.setVisibility(View.GONE);
                     finish();
                     return true;
@@ -914,14 +1113,21 @@ public class PlayerActivity extends Activity {
         }
         switch (code) {
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-            case KeyEvent.KEYCODE_MEDIA_PLAY:
-            case KeyEvent.KEYCODE_MEDIA_PAUSE:
             case KeyEvent.KEYCODE_HEADSETHOOK:
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
             case KeyEvent.KEYCODE_NUMPAD_ENTER:
             case KeyEvent.KEYCODE_SPACE:
                 if (down && event.getRepeatCount() == 0) togglePlayPause();
+                return true;
+            // Discrete PLAY/PAUSE are idempotent (0.4.7): PLAY on a
+            // playing video must not pause it, PAUSE on a paused one
+            // must not start it — the toggle folding did both.
+            case KeyEvent.KEYCODE_MEDIA_PLAY:
+                if (down && event.getRepeatCount() == 0) resumePlayback();
+                return true;
+            case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                if (down && event.getRepeatCount() == 0) pausePlayback();
                 return true;
             case KeyEvent.KEYCODE_DPAD_LEFT: {
                 if (down) {
@@ -992,7 +1198,7 @@ public class PlayerActivity extends Activity {
             if (dur <= 0) return;
             long target = Math.max(0, Math.min(dur - 500, pos + deltaMs));
             video.seekTo((int) target);
-            saveProgress();
+            saveSeekPosition();
         } catch (IllegalStateException ignored) { }
         showOsd();
         publishState();
@@ -1004,6 +1210,16 @@ public class PlayerActivity extends Activity {
         if (progressKey.isEmpty() || video == null || !prepared) return;
         try {
             PlayerProgressStore.save(this, progressKey,
+                    video.getCurrentPosition(), video.getDuration());
+        } catch (IllegalStateException ignored) { }
+    }
+
+    /** Persist after a seek (0.4.7): a seek alone never finishes a
+     *  play, so this goes through saveSeek, not the 95% rule. */
+    private void saveSeekPosition() {
+        if (progressKey.isEmpty() || video == null || !prepared) return;
+        try {
+            PlayerProgressStore.saveSeek(this, progressKey,
                     video.getCurrentPosition(), video.getDuration());
         } catch (IllegalStateException ignored) { }
     }

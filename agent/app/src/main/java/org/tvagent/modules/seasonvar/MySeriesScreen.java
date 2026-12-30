@@ -22,6 +22,7 @@ public class MySeriesScreen extends LinearLayout {
     private final ScreenHost host;
     private final TextView heading;
     private final FocusGrid grid;
+    private final FocusLine focusLine;
     private final LinearLayout emptyBox;
     private final TextView catalogButton;
 
@@ -47,16 +48,24 @@ public class MySeriesScreen extends LinearLayout {
             if (data == null) return false;
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
-                @Override public void onContinue(JSONObject t, JSONObject p) { openTile(t); }
+                @Override public void onContinue(JSONObject t, JSONObject p) {
+                    if (p != null && p.optInt("episode", 0) > 0)
+                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                                p.optString("translation", ""));
+                    else openTile(t);
+                }
                 // Removal is instant and unconfirmed (§3.6): rebuild and
                 // land on the neighbour, not back at the first tile.
                 @Override public void onChanged() { refreshKeeping(index); }
             });
             return true;
         });
+        focusLine = new FocusLine(ctx);
+        grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
         LayoutParams gridLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
         gridLp.topMargin = Theme.dp(ctx, 16);
         addView(grid, gridLp);
+        addView(focusLine);
 
         // ---- empty state (§3.6): how to add, plus the way into the catalog
         emptyBox = new LinearLayout(ctx);

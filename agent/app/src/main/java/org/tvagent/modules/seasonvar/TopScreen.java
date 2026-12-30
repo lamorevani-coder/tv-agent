@@ -1,0 +1,198 @@
+package org.tvagent.modules.seasonvar;
+
+import android.content.Context;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** «Топ» (0.4.7, Kimi proposal wave 2): the site's own top lists
+ *  /?mode=top for a day, a week and a month, in the site's order,
+ *  rendered with the same tiles/grid/card as the catalog. The
+ *  periods are plain GETs on the site (period=1|7|31, day is the
+ *  default); the service parses the same .pgs-search-wrap blocks as
+ *  search.
+ *
+ *  Honest note: the «1080 / HD / CC / RU» marks on the site's top
+ *  page are FILTER toggles, not per-card badges — the card data
+ *  carries no badges, so none are drawn or invented here. */
+public class TopScreen extends LinearLayout {
+
+    private static final int COLUMNS = 7;
+    private static final String[] PERIOD_KEYS = {"day", "week", "month"};
+    private static final String[] PERIOD_LABELS = {"День", "Неделя", "Месяц"};
+
+    private final ScreenHost host;
+    private final TextView status;
+    private final List<TextView> periodChips = new ArrayList<>();
+    private final FocusGrid grid;
+    private final FocusLine focusLine;
+    private int periodIndex = 0;
+    private int generation = 0;
+
+    public TopScreen(Context ctx, ScreenHost host) {
+        super(ctx);
+        this.host = host;
+        setOrientation(VERTICAL);
+        setBackground(Theme.backgroundGradient());
+        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
+                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
+        setClipChildren(false);
+        setClipToPadding(false);
+
+        LinearLayout headRow = new LinearLayout(ctx);
+        headRow.setOrientation(HORIZONTAL);
+        headRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView heading = new TextView(ctx);
+        heading.setText("Топ сериалов");
+        Theme.applyScreenTitle(heading);
+        heading.setFocusable(false);
+        headRow.addView(heading, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+        for (int i = 0; i < PERIOD_LABELS.length; i++) {
+            final int index = i;
+            TextView chip = new TextView(ctx);
+            chip.setText(PERIOD_LABELS[i]);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setFocusable(true);
+            chip.setFocusableInTouchMode(false);
+            chip.setClickable(true);
+            chip.setOnClickListener(v -> selectPeriod(index));
+            chip.setOnFocusChangeListener((v, hasFocus) -> styleChip(chip, index, hasFocus));
+            chip.setTag(index);
+            periodChips.add(chip);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 36));
+            if (i > 0) lp.leftMargin = Theme.dp(ctx, 10);
+            headRow.addView(chip, lp);
+        }
+        addView(headRow);
+        refreshChips();
+
+        status = new TextView(ctx);
+        Theme.applyBody(status);
+        status.setFocusable(false);
+        LayoutParams statusLp = new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        statusLp.topMargin = Theme.dp(ctx, 16);
+        addView(status, statusLp);
+
+        focusLine = new FocusLine(ctx);
+        grid = new FocusGrid(ctx, COLUMNS);
+        grid.setGapsDp(16, 16);
+        grid.setOnTileClickListener((tile, data, index) -> openTile(data));
+        grid.setOnTileLongClickListener((tile, data, index) -> {
+            if (data == null) return false;
+            TileMenu.show(getContext(), data, new TileMenu.Listener() {
+                @Override public void onOpen(JSONObject t) { openTile(t); }
+                @Override public void onContinue(JSONObject t, JSONObject p) {
+                    if (p != null && p.optInt("episode", 0) > 0)
+                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                                p.optString("translation", ""));
+                    else openTile(t);
+                }
+                @Override public void onChanged() { }
+            });
+            return true;
+        });
+        grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
+        LayoutParams gridLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
+        gridLp.topMargin = Theme.dp(ctx, 16);
+        addView(grid, gridLp);
+
+        addView(focusLine);
+
+        load();
+    }
+
+    /** Convenience factory with the same result as the constructor. */
+    public static View build(ScreenHost host) {
+        return new TopScreen(host.ctx(), host);
+    }
+
+    /** Entry focus: first tile, else the period chips. */
+    public boolean focusEntry() {
+        if (grid.getTileCount() > 0) return grid.restoreFocus();
+        if (!periodChips.isEmpty()) {
+            periodChips.get(periodIndex).post(periodChips.get(periodIndex)::requestFocus);
+            return true;
+        }
+        return false;
+    }
+
+    private void selectPeriod(int index) {
+        if (index == periodIndex && grid.getTileCount() > 0) return;
+        periodIndex = index;
+        refreshChips();
+        load();
+    }
+
+    private void refreshChips() {
+        for (TextView chip : periodChips) {
+            Object tag = chip.getTag();
+            styleChip(chip, tag instanceof Integer ? (Integer) tag : -1, chip.hasFocus());
+        }
+    }
+
+    /** Selected chip is amber; a focused unselected chip gets the
+     *  amber frame (same language as the card's translation chips). */
+    private void styleChip(TextView chip, int index, boolean focused) {
+        Context ctx = getContext();
+        boolean active = index == periodIndex;
+        Theme.applyChipText(chip, active);
+        chip.setBackground(focused && !active
+                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
+                : Theme.chipBackground(ctx, active));
+        if (focused && !active) chip.setTextColor(Theme.TEXT);
+        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
+                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+    }
+
+    private void load() {
+        status.setText("Загрузка топа…");
+        status.setVisibility(VISIBLE);
+        grid.setVisibility(GONE);
+        final int gen = ++generation;
+        final String period = PERIOD_KEYS[periodIndex];
+        host.io().execute(() -> {
+            JSONArray items = null;
+            try {
+                items = SeasonvarClient.top(getContext(), period).optJSONArray("items");
+            } catch (Exception e) {
+                items = null;
+            }
+            final JSONArray result = items;
+            host.post(() -> {
+                if (gen != generation) return;
+                if (result == null) {
+                    grid.clearTiles();
+                    status.setText("Топ не загрузился. Проверьте соединение и попробуйте ещё раз.");
+                    status.setVisibility(VISIBLE);
+                    return;
+                }
+                grid.setTiles(result, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
+                if (grid.getTileCount() == 0) {
+                    status.setText("Сайт не отдал топ за этот период.");
+                    status.setVisibility(VISIBLE);
+                    grid.setVisibility(GONE);
+                } else {
+                    status.setVisibility(GONE);
+                    grid.setVisibility(VISIBLE);
+                    grid.focusFirst();
+                }
+            });
+        });
+    }
+
+    private void openTile(JSONObject data) {
+        String url = data == null ? "" : data.optString("url", "");
+        if (url.isEmpty()) host.toast("Нет ссылки на сериал");
+        else host.openSerial(url);
+    }
+}

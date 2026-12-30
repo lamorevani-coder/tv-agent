@@ -37,6 +37,7 @@ public class CatalogScreen extends LinearLayout {
     private final LinearLayout panel;
     private final TextView summary;
     private final FocusGrid grid;
+    private final FocusLine focusLine;
     private final TextView endLabel;
     private final List<View> panelRows = new ArrayList<>();
     private View lastChangedRow;
@@ -104,15 +105,24 @@ public class CatalogScreen extends LinearLayout {
             if (data == null) return false;
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
-                @Override public void onContinue(JSONObject t, JSONObject p) { openTile(t); }
+                @Override public void onContinue(JSONObject t, JSONObject p) {
+                    // «Продолжить» deep-links to the exact episode (0.4.7).
+                    if (p != null && p.optInt("episode", 0) > 0)
+                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                                p.optString("translation", ""));
+                    else openTile(t);
+                }
                 @Override public void onChanged() { }
             });
             return true;
         });
         grid.setOnExitLeftListener((tile, index) -> focusPanelRow(index / COLUMNS));
         grid.setOnNearBottomListener(this::loadNextPage);
+        focusLine = new FocusLine(ctx);
+        grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
         gridColumn.addView(grid, new LayoutParams(
                 LayoutParams.MATCH_PARENT, 0, 1f));
+        gridColumn.addView(focusLine);
         endLabel = new TextView(ctx);
         Theme.applyHint(endLabel);
         endLabel.setFocusable(false);
@@ -309,6 +319,15 @@ public class CatalogScreen extends LinearLayout {
                         grid.clearTiles();
                         summary.setText("Каталог не загрузился.");
                         focusPanelRow(0);
+                    } else {
+                        // Re-arm the near-bottom trigger (0.4.7, Kimi
+                        // audit #2): the signal already fired for this
+                        // tile count, and before the fix the rest of
+                        // the catalog stayed unreachable until the
+                        // filters changed. The next focus move at the
+                        // bottom retries the page — a viewer gesture,
+                        // so no request loop.
+                        grid.rearmNearBottom();
                     }
                     host.toast("SeasonVar недоступен");
                     return;

@@ -37,7 +37,7 @@ import java.util.concurrent.Executors;
  *  nothing but the service status for the header. */
 public final class SeasonvarActivity extends Activity implements ScreenHost {
 
-    private enum Kind { HOME, CATALOG, SEARCH, MY_SERIES, CARD }
+    private enum Kind { HOME, CATALOG, SEARCH, MY_SERIES, MY_UPDATES, TOP, CARD }
 
     private static final class Entry {
         final Kind kind;
@@ -145,6 +145,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
             ((CardScreen) top.screen).onReturnFromPlayer();
         else if (top.screen instanceof HomeScreen)
             ((HomeScreen) top.screen).refresh();
+        else if (top.screen instanceof MyUpdatesScreen)
+            ((MyUpdatesScreen) top.screen).refresh();
     }
 
     @Override protected void onDestroy() {
@@ -162,6 +164,12 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     @Override public void openSerial(String url) {
         if (url == null || url.isEmpty()) { toast("Нет ссылки на сериал"); return; }
         push(Kind.CARD, new CardScreen(this, this, url));
+    }
+
+    /** Deep link (0.4.7): the card lands on the exact episode. */
+    @Override public void openSerial(String url, int episode, String translationKey) {
+        if (url == null || url.isEmpty()) { toast("Нет ссылки на сериал"); return; }
+        push(Kind.CARD, new CardScreen(this, this, url, episode, translationKey));
     }
 
     @Override public void goHome() {
@@ -182,6 +190,16 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     @Override public void goMySeries() {
         if (!popTo(Kind.MY_SERIES))
             push(Kind.MY_SERIES, new MySeriesScreen(this, this));
+    }
+
+    @Override public void goMyUpdates() {
+        if (!popTo(Kind.MY_UPDATES))
+            push(Kind.MY_UPDATES, new MyUpdatesScreen(this, this));
+    }
+
+    @Override public void goTop() {
+        if (!popTo(Kind.TOP))
+            push(Kind.TOP, new TopScreen(this, this));
     }
 
     @Override public void toast(String text) {
@@ -273,6 +291,10 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
             ((SearchScreen) screen).refresh();
             return;
         }
+        if (screen instanceof MyUpdatesScreen) {
+            ((MyUpdatesScreen) screen).refresh();
+            return;
+        }
         final View last = entry.lastFocus;
         screen.post(() -> {
             if (last == null || !last.requestFocus()) focusEntry(screen);
@@ -285,6 +307,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         else if (screen instanceof CatalogScreen) ((CatalogScreen) screen).focusEntry();
         else if (screen instanceof SearchScreen) ((SearchScreen) screen).focusEntry();
         else if (screen instanceof MySeriesScreen) ((MySeriesScreen) screen).focusEntry();
+        else if (screen instanceof MyUpdatesScreen) ((MyUpdatesScreen) screen).focusEntry();
+        else if (screen instanceof TopScreen) ((TopScreen) screen).focusEntry();
         else if (screen instanceof CardScreen) ((CardScreen) screen).focusEntry();
     }
 }

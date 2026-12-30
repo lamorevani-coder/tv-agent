@@ -66,6 +66,9 @@ public class CardScreen extends LinearLayout {
     private final TextView metaView;
     private final LinearLayout ratingsRow;
     private final TextView descriptionView;
+    private final TextView directorView;
+    private final TextView actorsView;
+    private boolean actorsExpanded;
     private final LinearLayout translationsRow;
     private final TextView episodesHeading;
     private final GridLayout episodesGrid;
@@ -78,9 +81,25 @@ public class CardScreen extends LinearLayout {
     private int translationIndex = -1;
     private final List<TextView> translationChips = new ArrayList<>();
     private int generation = 0;
+    /** Deep link (0.4.7): 1-based episode to land on, 0 = none; the
+     *  translation key to preselect, null = the stored preference. */
+    private int deepEpisode = 0;
+    private String deepTranslationKey;
+    /** True between buildEpisodes arming the deep focus and its post
+     *  running; render()'s focusEntry must not override it. */
+    private boolean deepFocusArmed;
 
     public CardScreen(Context ctx, ScreenHost host, String url) {
         this(ctx, host, url, pageIdFromUrl(url));
+    }
+
+    /** Deep-linked card (0.4.7): after the data lands, the given
+     *  translation is preselected and focus lands on the episode. */
+    public CardScreen(Context ctx, ScreenHost host, String url,
+                      int deepEpisode, String deepTranslationKey) {
+        this(ctx, host, url, pageIdFromUrl(url));
+        this.deepEpisode = Math.max(0, deepEpisode);
+        this.deepTranslationKey = deepTranslationKey;
     }
 
     public CardScreen(Context ctx, ScreenHost host, String url, int pageId) {
@@ -180,6 +199,28 @@ public class CardScreen extends LinearLayout {
         descriptionView.setFocusable(false);
         right.addView(descriptionView, rightRowLp(ctx, 12));
 
+        // «О сериале» (0.4.7): director line and the actors list from
+        // the season page's own info block, shown only when the
+        // service parsed them — never invented. The actors view is
+        // focusable and expands on OK (the list is long; two lines by
+        // default).
+        directorView = new TextView(ctx);
+        Theme.applyMeta(directorView);
+        directorView.setFocusable(false);
+        right.addView(directorView, rightRowLp(ctx, 8));
+
+        actorsView = new TextView(ctx);
+        Theme.applyMeta(actorsView);
+        actorsView.setMaxLines(2);
+        actorsView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        actorsView.setFocusable(true);
+        actorsView.setFocusableInTouchMode(false);
+        actorsView.setClickable(true);
+        actorsView.setOnClickListener(v -> toggleActors());
+        actorsView.setOnFocusChangeListener((v, hasFocus) -> actorsView.setBackground(
+                hasFocus ? Theme.focusBackground(ctx, 0x00000000) : null));
+        right.addView(actorsView, rightRowLp(ctx, 6));
+
         HorizontalScrollView chipsScroll = new HorizontalScrollView(ctx);
         chipsScroll.setHorizontalScrollBarEnabled(false);
         chipsScroll.setFocusable(false);
@@ -265,25 +306,33 @@ public class CardScreen extends LinearLayout {
         }
     }
 
-    /** Fold the position the player recorded (0.4.5) into LocalStore.
-     *  The player writes under a key composed from this serial's
-     *  progress record (translation+episode); folding on every card
-     *  load keeps «Продолжить» honest after any return path — from the
-     *  player back here, or via a Home «Продолжить» tile. */
+    /** Fold the positions the player recorded (0.4.5) into LocalStore.
+     *  0.4.7 (Kimi audit #3): the fold MARKS each record folded and
+     *  leaves it in the player store — the 0.4.6 clear() here deleted
+     *  the only copy the relay road's resume reads (the player
+     *  self-resumes from its own store), so a seasonvar.play after
+     *  any card visit started from zero. The fold now also walks
+     *  EVERY episode record of this serial, not only the one
+     *  LocalStore points at, and skips records already folded at
+     *  their current updated_at, so a stale record cannot overwrite
+     *  a newer LocalStore position. */
     private void foldPlayerProgress() {
-        JSONObject progress = LocalStore.getProgress(getContext(), url);
-        if (progress == null) return;
-        String key = PlayerProgressStore.seasonvarKey(url,
-                progress.optString("translation", "0"),
-                progress.optInt("episode", 0));
-        JSONObject rec = PlayerProgressStore.get(getContext(), key);
-        if (rec == null) return;
-        LocalStore.updatePosition(getContext(), url,
-                progress.optString("translation", "0"),
-                progress.optInt("episode", 0),
-                rec.optLong("position_ms", 0), rec.optLong("duration_ms", 0),
-                rec.optBoolean("finished", false));
-        PlayerProgressStore.clear(getContext(), key);
+        Context ctx = getContext();
+        String prefix = "sv|" + url + "|";
+        for (String key : PlayerProgressStore.keysWithPrefix(ctx, prefix)) {
+            JSONObject rec = PlayerProgressStore.get(ctx, key);
+            if (rec == null || !PlayerProgressStore.foldNeeded(rec)) continue;
+            // sv|<serial url>|<translation>|<episode number>
+            String[] parts = key.split("\\|", -1);
+            if (parts.length != 4) continue;
+            int episode;
+            try { episode = Integer.parseInt(parts[3]); }
+            catch (Exception e) { continue; }
+            LocalStore.updatePosition(ctx, url, parts[2], episode,
+                    rec.optLong("position_ms", 0), rec.optLong("duration_ms", 0),
+                    rec.optBoolean("finished", false));
+            PlayerProgressStore.markFolded(ctx, key);
+        }
     }
 
     // ------------------------------------------------------------------- data
@@ -375,6 +424,8 @@ public class CardScreen extends LinearLayout {
         descriptionView.setText(description);
         descriptionView.setVisibility(description.isEmpty() ? GONE : VISIBLE);
 
+        buildAbout(data);
+
         favoriteButton.setText(LocalStore.isFavorite(getContext(), url)
                 ? "Убрать из моих сериалов" : "В мои сериалы");
 
@@ -382,7 +433,7 @@ public class CardScreen extends LinearLayout {
         status.setVisibility(GONE);
         retryButton.setVisibility(GONE);
         content.setVisibility(VISIBLE);
-        post(this::focusEntry);
+        post(() -> { if (!deepFocusArmed) focusEntry(); });
     }
 
     /** Meta line "год · страна · жанры" from present fields only — no
@@ -428,12 +479,63 @@ public class CardScreen extends LinearLayout {
     }
 
     /** Rating chips: each only when its field came (§2.2); a votes count
-     *  rides next to its digit only when present with the rating. */
+     *  rides next to its digit only when present with the rating. The
+     *  age limit (0.4.7) rides as a plain chip at the end of the row
+     *  when the season page named one («Ограничение: 18+»). */
     private void buildRatings(JSONObject data) {
         ratingsRow.removeAllViews();
         addRating(data, true, "kinopoisk", "kinopoisk_votes");
         addRating(data, false, "imdb", "imdb_votes");
+        String age = SeasonvarClient.str(data, "age_limit");
+        if (!age.isEmpty()) {
+            Context ctx = getContext();
+            TextView chip = new TextView(ctx);
+            chip.setText(age);
+            Theme.applyVotes(chip);
+            chip.setFocusable(false);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            if (ratingsRow.getChildCount() > 0) lp.leftMargin = Theme.dp(ctx, 10);
+            ratingsRow.addView(chip, lp);
+        }
         ratingsRow.setVisibility(ratingsRow.getChildCount() > 0 ? VISIBLE : GONE);
+    }
+
+    /** «О сериале» (0.4.7): director and actors from the season page's
+     *  info block (service parses them into the card). Each line is
+     *  shown only when its field came — the guest tooltip has neither,
+     *  so a card without them simply has no block. */
+    private void buildAbout(JSONObject data) {
+        String director = SeasonvarClient.str(data, "director");
+        directorView.setText(director.isEmpty() ? "" : "Режиссёр: " + director);
+        directorView.setVisibility(director.isEmpty() ? GONE : VISIBLE);
+
+        String actors = actorsString(data.opt("actors"));
+        actorsExpanded = false;
+        actorsView.setMaxLines(2);
+        actorsView.setText(actors.isEmpty() ? "" : "В ролях: " + actors);
+        actorsView.setVisibility(actors.isEmpty() ? GONE : VISIBLE);
+    }
+
+    private void toggleActors() {
+        actorsExpanded = !actorsExpanded;
+        actorsView.setMaxLines(actorsExpanded ? Integer.MAX_VALUE : 2);
+    }
+
+    private static String actorsString(Object actors) {
+        if (actors == null || actors == JSONObject.NULL) return "";
+        if (actors instanceof JSONArray) {
+            JSONArray a = (JSONArray) actors;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < a.length(); i++) {
+                String name = a.optString(i, "").trim();
+                if (name.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(name);
+            }
+            return sb.toString();
+        }
+        return actors.toString().trim();
     }
 
     private void addRating(JSONObject data, boolean kinopoisk,
@@ -504,7 +606,10 @@ public class CardScreen extends LinearLayout {
         }
         noTranslations.setVisibility(GONE);
         translationIndex = 0;
-        String preferred = LocalStore.getPreferredTranslation(ctx, url);
+        // A deep link's translation outranks the stored preference
+        // (0.4.7): the viewer came for THAT voice's episode.
+        String preferred = deepTranslationKey;
+        if (preferred == null) preferred = LocalStore.getPreferredTranslation(ctx, url);
         JSONObject progress = LocalStore.getProgress(ctx, url);
         if (preferred == null && progress != null)
             preferred = progress.optString("translation", "");
@@ -595,6 +700,7 @@ public class CardScreen extends LinearLayout {
         if (progress != null
                 && tr.optString("key", "0").equals(progress.optString("translation", "")))
             watchedUpTo = progress.optInt("episode", 0);
+        View deepTarget = null;
         for (int e = 0; e < episodes.length(); e++) {
             JSONObject ep = episodes.optJSONObject(e);
             if (ep == null) continue;
@@ -624,6 +730,7 @@ public class CardScreen extends LinearLayout {
                 if (hasFocus) scrollToChild(tile);
             });
             tile.setOnClickListener(v -> playEpisode(tr, index, episode, tile));
+            if (e + 1 == deepEpisode) deepTarget = tile;
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
                     GridLayout.spec(e / EPISODE_COLUMNS),
                     GridLayout.spec(e % EPISODE_COLUMNS));
@@ -632,6 +739,19 @@ public class CardScreen extends LinearLayout {
             if (e % EPISODE_COLUMNS > 0) lp.leftMargin = Theme.dp(ctx, 12);
             if (e >= EPISODE_COLUMNS) lp.topMargin = Theme.dp(ctx, 12);
             episodesGrid.addView(tile, lp);
+        }
+        // Deep link (0.4.7): land focus on the requested episode once,
+        // then forget it — a later translation switch rebuilds the
+        // grid and must not yank focus back.
+        if (deepTarget != null) {
+            deepEpisode = 0;
+            deepFocusArmed = true;
+            final View target = deepTarget;
+            post(() -> {
+                deepFocusArmed = false;
+                target.requestFocus();
+                scrollToChild(target);
+            });
         }
     }
 
@@ -773,21 +893,30 @@ public class CardScreen extends LinearLayout {
                         .putExtra("progress_key", PlayerProgressStore.seasonvarKey(
                                 url, translationKey, index + 1))
                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                // Next-episode queue (0.4.6): every following episode
-                // whose file the card already carries, in order. The
-                // player offers/auto-advances through it; next_final
-                // is true only when the queue really reaches the
-                // season's last episode (or this one is the last).
+                // Next-episode queue (0.4.6, reworked 0.4.7): EVERY
+                // following episode of the season, each with a fresh
+                // resolve URL the player GETs at transition time
+                // (Kimi audit #4: a file resolved at start is dead by
+                // transition — secureMark rotates). The card's own
+                // episode file rides along as the baked fallback for
+                // when the resolve fails twice. An episode enters the
+                // queue only if it has a resolve URL or a baked file;
+                // the three lists stay index-aligned ("" = absent).
                 java.util.ArrayList<String> nUrls = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nResolve = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nTitles = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nKeys = new java.util.ArrayList<>();
                 if (all != null) {
                     for (int j = index + 1; j < all.length(); j++) {
                         JSONObject nep = all.optJSONObject(j);
                         String nf = nep == null ? "" : nep.optString("file", "");
-                        if (nf.isEmpty()) break; // chain breaks: no honest queue past it
+                        String ru = SeasonvarClient.playUrl(getContext(), url,
+                                translationKey, j + 1);
+                        if (nf.isEmpty() && ru.isEmpty()) break;
                         nUrls.add(nf);
-                        nTitles.add(serialTitle + " — " + nep.optString("title", ""));
+                        nResolve.add(ru);
+                        nTitles.add(serialTitle + " — "
+                                + (nep == null ? "" : nep.optString("title", "")));
                         nKeys.add(PlayerProgressStore.seasonvarKey(
                                 url, translationKey, j + 1));
                     }
@@ -796,6 +925,7 @@ public class CardScreen extends LinearLayout {
                         && index + 1 + nUrls.size() == all.length();
                 if (!nUrls.isEmpty()) {
                     playIntent.putStringArrayListExtra("next_urls", nUrls);
+                    playIntent.putStringArrayListExtra("next_resolve_urls", nResolve);
                     playIntent.putStringArrayListExtra("next_titles", nTitles);
                     playIntent.putStringArrayListExtra("next_keys", nKeys);
                 }

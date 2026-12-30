@@ -112,6 +112,33 @@ public final class SeasonvarClient {
         return get(ctx, "resume", null);
     }
 
+    /** The site's top for a period (0.4.7): "day" | "week" | "month"
+     *  -> {"items": [...]} in the site's own order, same item shape
+     *  as search. */
+    public static JSONObject top(Context ctx, String period) throws Exception {
+        return get(ctx, "top", "?period=" + enc(period == null ? "day" : period));
+    }
+
+    /** Full relay URL of the play door for ONE episode (0.4.7): the
+     *  player GETs it at next-episode transition time to resolve the
+     *  file fresh (secureMark rotates; a URL resolved when the
+     *  current episode started is dead by then). "" when the relay
+     *  base is not configured — the caller then simply passes no
+     *  resolve URL and the player uses its baked fallback. */
+    public static String playUrl(Context ctx, String serialUrl, String translation,
+                                 int episode) {
+        try {
+            Prefs prefs = Prefs.load(ctx);
+            String base = Updater.httpBase(prefs.relayUrl);
+            if (base.isEmpty()) return "";
+            return base + "/agent/seasonvar/play?url=" + enc(serialUrl)
+                    + "&translation=" + enc(translation == null ? "0" : translation)
+                    + "&episode=" + episode;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
     /** Filter dictionaries of the site's own catalog filter (genres,
      *  countries, years, sorts, origins) for the catalog screen. */
     public static JSONObject filters(Context ctx) throws Exception {

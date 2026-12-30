@@ -26,6 +26,11 @@ public interface ScreenHost {
     /** Open the details screen for this season page url. */
     void openSerial(String url);
 
+    /** Open the details screen deep-linked to one episode (0.4.7):
+     *  the card preselects the translation (when given) and lands
+     *  focus on that episode's tile instead of the top of the card. */
+    void openSerial(String url, int episode, String translationKey);
+
     /** Navigate to the home screen (shelves, §3.1). */
     void goHome();
 
@@ -37,6 +42,13 @@ public interface ScreenHost {
 
     /** Navigate to the local "Мои сериалы" screen (§3.6). */
     void goMySeries();
+
+    /** Navigate to «Мои обновления» (0.4.7): the shared updates feed
+     *  filtered locally to the viewer's own serials. */
+    void goMyUpdates();
+
+    /** Navigate to the site's «Топ» screen (0.4.7). */
+    void goTop();
 
     /** Short user-facing message. */
     void toast(String text);

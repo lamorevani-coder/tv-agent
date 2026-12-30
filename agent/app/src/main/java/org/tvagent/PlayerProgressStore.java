@@ -14,8 +14,14 @@ import org.json.JSONObject;
  *  every pause, seek, periodic tick (5 s) and exit, and marks the
  *  record finished instead of storing a position once playback passes
  *  95% of the duration. The caller (the SeasonVar module) folds the
- *  record into its own store when its screens are shown again and
- *  clears it here. Plays without a progress_key record nothing. */
+ *  record into its own store when its screens are shown again — since
+ *  0.4.7 it MARKS the record folded (markFolded) instead of clearing
+ *  it: this store is the single source of truth for resume, and the
+ *  relay road's seasonvar.play relies on the player's self-resume
+ *  reading the record long after any fold (the 0.4.6 fold-and-clear
+ *  silently killed relay resume, Kimi audit). A fresh save() replaces
+ *  the record wholesale, dropping the folded mark. Plays without a
+ *  progress_key record nothing. */
 public final class PlayerProgressStore {
     private PlayerProgressStore() { }
 
@@ -56,6 +62,56 @@ public final class PlayerProgressStore {
     public static void clear(Context ctx, String key) {
         if (ctx == null || key == null || key.isEmpty()) return;
         store(ctx).edit().remove(key).apply();
+    }
+
+    /** Position save after a SEEK (0.4.7): a seek alone never marks a
+     *  play finished — the 95% rule in save() turned a stray rewind
+     *  into the last 5% into a "watched" record and wiped the resume
+     *  point (Kimi audit). finished is stored false; a record that was
+     *  finished and is seeked back into the middle honestly un-finishes. */
+    public static void saveSeek(Context ctx, String key, long positionMs, long durationMs) {
+        if (ctx == null || key == null || key.isEmpty()) return;
+        try {
+            JSONObject rec = new JSONObject()
+                    .put("position_ms", Math.max(0, positionMs))
+                    .put("duration_ms", Math.max(0, durationMs))
+                    .put("finished", false)
+                    .put("updated_at", System.currentTimeMillis());
+            store(ctx).edit().putString(key, rec.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    /** Mark a record as folded into the module store at its current
+     *  updated_at (0.4.7). The record itself — position included —
+     *  STAYS: the player's self-resume (the relay road) reads it.
+     *  foldNeeded() is false until the player saves again. */
+    public static void markFolded(Context ctx, String key) {
+        JSONObject rec = get(ctx, key);
+        if (rec == null) return;
+        try {
+            rec.put("folded_at", rec.optLong("updated_at", 0));
+            store(ctx).edit().putString(key, rec.toString()).apply();
+        } catch (Exception ignored) { }
+    }
+
+    /** True when the record holds data the module has not folded yet. */
+    public static boolean foldNeeded(JSONObject rec) {
+        if (rec == null) return false;
+        return rec.optLong("folded_at", -1) != rec.optLong("updated_at", -2);
+    }
+
+    /** All stored keys with this prefix (0.4.7): the module fold walks
+     *  every episode record of one serial, not only the episode its
+     *  own store currently points at — a relay-road play of another
+     *  episode must fold too. */
+    public static java.util.List<String> keysWithPrefix(Context ctx, String prefix) {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        if (ctx == null || prefix == null) return out;
+        try {
+            for (String k : store(ctx).getAll().keySet())
+                if (k != null && k.startsWith(prefix)) out.add(k);
+        } catch (Exception ignored) { }
+        return out;
     }
 
     /** Shared progress-key shape for module plays:
