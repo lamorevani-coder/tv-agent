@@ -238,6 +238,33 @@ public class PlayerActivity extends Activity {
         }
     };
 
+    /** Delayed close after a finale badge (0.5.0, Qwen audit #5):
+     *  before this, the completion listener posted two anonymous
+     *  lambdas nothing could cancel — if a new play() started inside
+     *  the 3 s window (a relay command, a quick card re-entry), the
+     *  stale lambda finished the NEW playback. One named Runnable,
+     *  cancelled by resetOverlays (every play), by startNext, by any
+     *  key press, and in onDestroy. */
+    private final Runnable delayedFinish = () -> {
+        if (!isFinishing()) finish();
+    };
+
+    private void scheduleDelayedFinish() {
+        ui.removeCallbacks(delayedFinish);
+        ui.postDelayed(delayedFinish, 3000);
+    }
+
+    private void cancelDelayedFinish() {
+        ui.removeCallbacks(delayedFinish);
+    }
+
+    /** Sleep timer (0.5.0, Qwen wave 2 #12): «стоп после этой серии».
+     *  Toggled with the remote's MENU key; while on, the OSD meta
+     *  line carries the state, and completion closes the player
+     *  instead of offering or auto-playing the next episode. The
+     *  flag is per player session, deliberately not persisted. */
+    private boolean sleepAfterEpisode;
+
     private final Runnable hideOsd = () -> {
         if (video != null && video.isPlaying()) setOsdVisible(false);
     };
@@ -384,16 +411,26 @@ public class PlayerActivity extends Activity {
                 emit("media_stopped", d);
             } catch (Exception ignored) { }
             publishState();
+            // Sleep timer (0.5.0): the viewer asked to stop after
+            // this episode — no end panel, no auto-advance; the
+            // finished position was already saved above, and the
+            // close itself is the cancellable delayed finish (any
+            // key press inside the window keeps the player open).
+            if (sleepAfterEpisode) {
+                flashBadge("Таймер сна: стоп после этой серии");
+                scheduleDelayedFinish();
+                return;
+            }
             // Next episode (0.4.6): offer it with an auto-advance
             // countdown instead of dropping the viewer on the card.
             if (!nextQueue.isEmpty()) {
                 enterEndPanel();
             } else if (nextFinal) {
                 flashBadge("Это последняя серия");
-                ui.postDelayed(() -> { if (!isFinishing()) finish(); }, 3000);
+                scheduleDelayedFinish();
             } else if (nextSeasonFinal) {
                 flashBadge("Это последняя серия сезона");
-                ui.postDelayed(() -> { if (!isFinishing()) finish(); }, 3000);
+                scheduleDelayedFinish();
             } else {
                 finish();
             }
@@ -490,6 +527,7 @@ public class PlayerActivity extends Activity {
      *  the flags went false while the views stayed VISIBLE. */
     private void resetOverlays() {
         ui.removeCallbacks(countdownTick);
+        cancelDelayedFinish();
         countdownCancelled = false;
         if (choicePanel != null) choicePanel.setVisibility(View.GONE);
         if (endPanel != null) endPanel.setVisibility(View.GONE);
@@ -869,7 +907,11 @@ public class PlayerActivity extends Activity {
                 if (file != null && !file.isEmpty()) {
                     resolvingNext = false;
                     startNext(item, file);
-                } else if (attempt < 2) {
+                } else if (attempt < 1) {
+                    // Two attempts total (0.5.0): the read budget per
+                    // attempt now covers the whole relay+service
+                    // chain (see fetchResolve), so the old third try
+                    // would only stretch a dead transition further.
                     resolveNext(item, attempt + 1);
                 } else if (!item.bakedUrl.isEmpty()) {
                     resolvingNext = false;
@@ -891,8 +933,14 @@ public class PlayerActivity extends Activity {
         try {
             conn = (java.net.HttpURLConnection)
                     new java.net.URL(resolveUrl).openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(10000);
+            // End-to-end budget aligned (0.5.0, Qwen audit #4): the
+            // chain behind this GET is relay (45 s door) -> service
+            // (two fetches of 15 s + a possible 6 s probe). The old
+            // 8+10 s gave up long before the service could answer,
+            // so slow-but-healthy resolves read as dead links. The
+            // player now out-waits the whole chain.
+            conn.setConnectTimeout(10000);
+            conn.setReadTimeout(50000);
             conn.setRequestMethod("GET");
             try {
                 String token = Prefs.load(this).token;
@@ -944,6 +992,7 @@ public class PlayerActivity extends Activity {
 
     /** Actually switch the video to the (fresh or baked) next file. */
     private void startNext(NextItem item, String fileUrl) {
+        cancelDelayedFinish();
         playGeneration++;
         pendingNext = null;
         currentUrl = fileUrl;
@@ -1015,6 +1064,9 @@ public class PlayerActivity extends Activity {
         PlayerActivity a = instance;
         if (a == null || a.isFinishing() || a.video == null) return false;
         a.ui.post(() -> {
+            // A command key is activity too (0.5.0): it must not be
+            // overruled by a stale delayed finish from a finale.
+            if (keycode != KeyEvent.KEYCODE_MEDIA_STOP) a.cancelDelayedFinish();
             switch (keycode) {
                 case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
                     a.togglePlayPause();
@@ -1076,6 +1128,10 @@ public class PlayerActivity extends Activity {
                 if (mb.length() > 0) mb.append(" · ");
                 mb.append("Субтитры: есть");
             }
+            if (sleepAfterEpisode) {
+                if (mb.length() > 0) mb.append(" · ");
+                mb.append("Стоп после серии");
+            }
             osdMeta.setText(mb.toString());
             osdMeta.setVisibility(mb.length() == 0 ? View.GONE : View.VISIBLE);
         }
@@ -1114,6 +1170,10 @@ public class PlayerActivity extends Activity {
 
     // ------------------------------------------------------------ keys
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        // Any key press is viewer activity (0.5.0): a pending delayed
+        // finish belongs to the previous episode's finale, never to
+        // whatever the viewer is doing now.
+        if (event.getAction() == KeyEvent.ACTION_DOWN) cancelDelayedFinish();
         if (video != null && prepared && handleTransportKey(event)) return true;
         return super.dispatchKeyEvent(event);
     }
@@ -1235,6 +1295,18 @@ public class PlayerActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
                 if (down) seekBy(SEEK_MEDIA_KEY_MS);
                 return true;
+            case KeyEvent.KEYCODE_MENU:
+                // Sleep timer toggle (0.5.0): MENU is not transport
+                // anywhere else in this player, and the state is
+                // announced both as a badge and in the OSD meta line.
+                if (down && event.getRepeatCount() == 0) {
+                    sleepAfterEpisode = !sleepAfterEpisode;
+                    flashBadge(sleepAfterEpisode
+                            ? "Таймер сна: стоп после этой серии"
+                            : "Таймер сна: выключен");
+                    showOsd();
+                }
+                return true;
             case KeyEvent.KEYCODE_MEDIA_NEXT:
                 if (down && event.getRepeatCount() == 0) skipToNext();
                 return true;
@@ -1262,7 +1334,15 @@ public class PlayerActivity extends Activity {
 
     private void togglePlayPause() {
         if (choosing) { confirmResumeChoice(); return; }
-        if (endPanelActive) { goNext(); return; }
+        if (endPanelActive) {
+            // The session-key path and skipToNext both retry a failed
+            // resolve; this path sent goNext() unconditionally, which
+            // on an empty queue just closed the player (0.5.0, Qwen
+            // audit #9 — the branch DeepSeek's 0.4.9 fix missed here).
+            if (resolveError) retryPendingNext();
+            else goNext();
+            return;
+        }
         try {
             if (video.isPlaying()) {
                 video.pause();
@@ -1376,6 +1456,7 @@ public class PlayerActivity extends Activity {
         ui.removeCallbacks(osdTick);
         ui.removeCallbacks(progressTick);
         ui.removeCallbacks(countdownTick);
+        ui.removeCallbacks(delayedFinish);
         if (session != null) {
             try {
                 session.setActive(false);

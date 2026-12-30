@@ -2,6 +2,7 @@ package org.tvagent.modules.seasonvar;
 
 import android.content.Context;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -10,6 +11,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 
 /** «Топ» (0.4.7, Kimi proposal wave 2): the site's own top lists
@@ -241,9 +243,16 @@ public class TopScreen extends LinearLayout {
                     grid.clearTiles();
                     status.setText("Топ не загрузился. Проверьте соединение и попробуйте ещё раз.");
                     status.setVisibility(VISIBLE);
+                    // The status is the only thing on screen: keep
+                    // it focusable so the remote is never dead here
+                    // (0.5.0, Qwen wave 2 #13's reachable part).
+                    status.setFocusable(true);
+                    status.post(status::requestFocus);
                     return;
                 }
-                grid.setTiles(LocalStore.withoutBlacklisted(getContext(), result),
+                status.setFocusable(false);
+                JSONArray visible = LocalStore.withoutBlacklisted(getContext(), result);
+                grid.setTiles(visible,
                         Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
                 if (grid.getTileCount() == 0) {
                     status.setText("Сайт не отдал топ за этот период.");
@@ -253,9 +262,94 @@ public class TopScreen extends LinearLayout {
                     status.setVisibility(GONE);
                     grid.setVisibility(VISIBLE);
                     grid.focusFirst();
+                    enrichTiles(visible);
                 }
             });
         });
+    }
+
+    /** Cardmeta enrichment, the catalog's own mechanism (0.5.0,
+     *  Vol's live photos of 0.4.9): the top feed's tiles used to
+     *  carry only whatever the service's meta cache happened to
+     *  hold at that moment — one load showed year/country/ratings,
+     *  the next load of the same list showed bare titles. The
+     *  catalog asks cardmeta for every page and merges what the
+     *  service has ready; the top now does exactly the same, so
+     *  its tiles converge to the catalog's form (full two-line
+     *  title, original title, meta line, rating chips) instead of
+     *  depending on cache warmth. */
+    private void enrichTiles(JSONArray items) {
+        if (items == null || items.length() == 0) return;
+        List<Integer> ids = new ArrayList<>();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            int id = it == null ? 0 : it.optInt("page_id", 0);
+            if (id > 0) ids.add(id);
+        }
+        if (ids.isEmpty()) return;
+        final int[] pageIds = new int[ids.size()];
+        for (int i = 0; i < ids.size(); i++) pageIds[i] = ids.get(i);
+        host.io().execute(() -> {
+            JSONObject map = null;
+            try {
+                JSONObject resp = SeasonvarClient.cardmeta(getContext(), pageIds);
+                map = resp.optJSONObject("cardmeta");
+                if (map == null) map = resp;
+            } catch (Exception ignored) {
+                return;
+            }
+            final JSONObject meta = map;
+            host.post(() -> {
+                Iterator<String> keys = meta.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    JSONObject block = meta.optJSONObject(key);
+                    if (block == null) continue;
+                    try {
+                        grid.enrichTile(Integer.parseInt(key), block);
+                    } catch (NumberFormatException ignored) {
+                        // Envelope keys ("ok", ...) are not page_ids.
+                    }
+                }
+            });
+        });
+    }
+
+    /** Chip rows sit ABOVE the grid, and FocusGrid consumes DPAD_UP
+     *  at its first row by design (§1.4) — without this routing the
+     *  period and quality chips were unreachable from the grid
+     *  (0.5.0, Qwen audit #8). Up from the first row lands on the
+     *  quality row, up again on the period row; down walks back. */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int key = event.getKeyCode();
+            View focused = findFocus();
+            boolean inGrid = focused instanceof TileView;
+            boolean onQuality = qualityChips.contains(focused);
+            boolean onPeriod = periodChips.contains(focused);
+            if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                if (inGrid && grid.getFocusedIndex() < COLUMNS
+                        && !qualityChips.isEmpty()) {
+                    TextView chip = qualityChips.get(qualityIndex);
+                    chip.post(chip::requestFocus);
+                    return true;
+                }
+                if (onQuality && !periodChips.isEmpty()) {
+                    TextView chip = periodChips.get(periodIndex);
+                    chip.post(chip::requestFocus);
+                    return true;
+                }
+            } else if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (onPeriod && !qualityChips.isEmpty()) {
+                    TextView chip = qualityChips.get(qualityIndex);
+                    chip.post(chip::requestFocus);
+                    return true;
+                }
+                if (onQuality && grid.restoreFocus()) return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void openTile(JSONObject data) {

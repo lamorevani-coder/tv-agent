@@ -151,6 +151,13 @@ public final class Theme {
         if (value.isEmpty()) return null;
         TextView v = new TextView(ctx);
         v.setText((kinopoisk ? "КП " : "IMDb ") + value);
+        // One component, one line (0.5.0, Vol's live photo of 0.4.9):
+        // without singleLine the second chip in a 104dp tile row was
+        // squeezed by its sibling and wrapped into a vertical pill
+        // («IM/Db/7.6» in three lines). A chip never wraps; if the
+        // pair does not fit, TileView shrinks both chips instead.
+        v.setSingleLine(true);
+        v.setEllipsize(null);
         applyRating(v, kinopoisk);
         v.setBackground(chipBackground(ctx, false));
         v.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3));

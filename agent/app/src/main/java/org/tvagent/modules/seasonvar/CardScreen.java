@@ -1147,15 +1147,19 @@ public class CardScreen extends LinearLayout {
                                 + "&episode=" + (index + 1));
                 JSONObject play = resp.optJSONObject("play");
                 if (play != null) {
-                    file = play.optString("file", "");
+                    // str(), not optString (0.5.0): a JSON null «file»
+                    // became the literal string "null" here and the
+                    // player was handed a stream URL of "null" — the
+                    // same trap 0.4.9 closed for the other fields.
+                    file = SeasonvarClient.str(play, "file");
                     playLabel = SeasonvarClient.str(play, "translation_label");
                     playSub = SeasonvarClient.str(play, "subtitle");
                 }
-                if (file.isEmpty()) file = resp.optString("file", "");
+                if (file.isEmpty()) file = SeasonvarClient.str(resp, "file");
             } catch (Exception ignored) {
                 // No fresh resolve: fall through to the card's own file.
             }
-            if (file.isEmpty()) file = ep.optString("file", "");
+            if (file.isEmpty()) file = SeasonvarClient.str(ep, "file");
             final String resolved = file;
             // OSD facts (0.4.9): the resolve reply wins; the card's
             // own translation label / episode subtitle are the
@@ -1208,7 +1212,7 @@ public class CardScreen extends LinearLayout {
                 if (all != null) {
                     for (int j = index + 1; j < all.length(); j++) {
                         JSONObject nep = all.optJSONObject(j);
-                        String nf = nep == null ? "" : nep.optString("file", "");
+                        String nf = nep == null ? "" : SeasonvarClient.str(nep, "file");
                         String ru = SeasonvarClient.playUrl(getContext(), url,
                                 translationKey, j + 1);
                         if (nf.isEmpty() && ru.isEmpty()) break;

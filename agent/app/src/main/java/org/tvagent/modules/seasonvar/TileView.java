@@ -275,6 +275,20 @@ public class TileView extends FrameLayout {
             addRatingChip(ctx, true, rawRating(d, "kinopoisk"));
             addRatingChip(ctx, false, rawRating(d, "imdb"));
         }
+        if (chips.getChildCount() == 2) {
+            // Both ratings on one narrow tile (0.5.0): at the base
+            // 15sp the pair («КП 7.5» + «IMDb 7.6» + paddings +
+            // margin) is wider than a 104dp tile, and the second
+            // chip used to be crushed into a vertical pill on the
+            // live TV. Shrink the PAIR together — same size, same
+            // padding — so both stay one-line components.
+            for (int i = 0; i < 2; i++) {
+                TextView chip = (TextView) chips.getChildAt(i);
+                chip.setTextSize(12.5f);
+                chip.setPadding(Theme.dp(ctx, 6), Theme.dp(ctx, 3),
+                        Theme.dp(ctx, 6), Theme.dp(ctx, 3));
+            }
+        }
         chips.setVisibility(chips.getChildCount() > 0 ? VISIBLE : GONE);
     }
 
@@ -322,6 +336,16 @@ public class TileView extends FrameLayout {
         appendPart(sb, SeasonvarClient.str(d, "country"));
         appendPart(sb, genresString(d.opt("genres")));
         if (sb.length() == 0) {
+            // «Мои обновления» group tile (0.5.0, Qwen wave 1): the
+            // tile carries the group's new-entry count as its own
+            // field — the meta line states it plainly («+N» as a
+            // number of new episodes, from the feed count itself).
+            int fresh = d.optInt("new_count", 0);
+            if (fresh > 0) {
+                sb.append("+").append(fresh).append(" ")
+                        .append(newWord(fresh));
+                return sb.toString();
+            }
             // Resume-point caption (0.4.9, Kimi proposal #1's new
             // part): a «Продолжить просмотр» tile is a progress
             // record, not a catalog item — it has no year/country,
@@ -386,6 +410,14 @@ public class TileView extends FrameLayout {
             catch (Exception e) { return 0; }
         }
         return 0;
+    }
+
+    static String newWord(int n) {
+        int mod100 = n % 100, mod10 = n % 10;
+        if (mod100 >= 11 && mod100 <= 14) return "новых серий";
+        if (mod10 == 1) return "новая серия";
+        if (mod10 >= 2 && mod10 <= 4) return "новые серии";
+        return "новых серий";
     }
 
     static String seasonsWord(int n) {

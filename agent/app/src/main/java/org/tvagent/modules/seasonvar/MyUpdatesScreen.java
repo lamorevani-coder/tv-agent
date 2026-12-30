@@ -42,6 +42,10 @@ public class MyUpdatesScreen extends LinearLayout {
         int count;
         int latestSeason;
         int latestEpisode;
+        /** Day of the newest entry, from the feed's own pubDate
+         *  (0.5.0): «Сегодня» / «Вчера» / «30 декабря», or null when
+         *  the date did not parse — never guessed. */
+        String dayLabel;
     }
 
     private final ScreenHost host;
@@ -122,8 +126,13 @@ public class MyUpdatesScreen extends LinearLayout {
                     heading.setText("Мои обновления");
                     status.setText("Обновления не загрузились. Проверьте соединение и зайдите ещё раз.");
                     status.setVisibility(VISIBLE);
+                    // Only element on screen: focusable, so the
+                    // remote is never dead here (0.5.0).
+                    status.setFocusable(true);
+                    status.post(status::requestFocus);
                     return;
                 }
+                status.setFocusable(false);
                 render(feed);
             });
         });
@@ -172,6 +181,7 @@ public class MyUpdatesScreen extends LinearLayout {
                 } catch (Exception ignored) { }
                 g.latestSeason = seasonFromTitle(item.optString("title", ""));
                 g.latestEpisode = episodeFromTitle(item.optString("title", ""));
+                g.dayLabel = dayLabel(item.optString("date", ""));
                 byKey.put(key, g);
                 groups.add(g);
             } else {
@@ -194,7 +204,14 @@ public class MyUpdatesScreen extends LinearLayout {
         groups.removeIf(g -> SeasonvarClient.str(g.tile, "title").isEmpty());
 
         JSONArray tiles = new JSONArray();
-        for (Group g : groups) tiles.put(g.tile);
+        for (Group g : groups) {
+            // The «+N» count rides on the tile itself (0.5.0, Qwen
+            // wave 1): TileView renders it as the meta line. It is
+            // the group's own feed-entry count, the same number the
+            // focus line spells out.
+            try { g.tile.put("new_count", g.count); } catch (Exception ignored) { }
+            tiles.put(g.tile);
+        }
         grid.setTiles(tiles, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
         heading.setText("Мои обновления · " + groups.size());
 
@@ -216,6 +233,25 @@ public class MyUpdatesScreen extends LinearLayout {
         Group g = groups.get(index);
         String url = g.tile.optString("url", "");
         if (url.isEmpty()) { host.toast("Нет ссылки на сериал"); return; }
+        // First unwatched episode (0.5.0, Qwen wave 1): when a local
+        // progress record exists for this season page, OK lands on
+        // the episode the viewer has NOT seen yet — the record's own
+        // episode when it was left unfinished, the next one when it
+        // was finished — instead of always jumping to the feed's
+        // latest. The record is keyed by this very page URL, so its
+        // season is this group's season. Anything unclear (no
+        // record, record past the feed's latest) falls back to the
+        // 0.4.7 behaviour: the exact latest episode.
+        JSONObject p = LocalStore.getProgress(getContext(), url);
+        if (p != null && p.optInt("episode", 0) > 0) {
+            int target = p.optBoolean("position_finished", false)
+                    ? p.optInt("episode") + 1 : p.optInt("episode");
+            if (target > 0 && (g.latestEpisode <= 0 || target <= g.latestEpisode)) {
+                String tr = p.optString("translation", "");
+                host.openSerial(url, target, tr.isEmpty() ? null : tr);
+                return;
+            }
+        }
         // Deep link (wave 1 #3): the exact latest episode, not the
         // serial in general, when the feed title named it.
         if (g.latestEpisode > 0) host.openSerial(url, g.latestEpisode, null);
@@ -227,8 +263,40 @@ public class MyUpdatesScreen extends LinearLayout {
         return grid.getTileCount() > 0 && grid.restoreFocus();
     }
 
+    /** Day label for a feed pubDate (RFC-822, the site's own RSS
+     *  format): «Сегодня» / «Вчера» in the device's timezone, else
+     *  «30 декабря». Null when the date does not parse — the label
+     *  is simply absent then, never approximated. */
+    private static String dayLabel(String pubDate) {
+        if (pubDate == null || pubDate.isEmpty()) return null;
+        java.util.Date when;
+        try {
+            when = new java.text.SimpleDateFormat(
+                    "EEE, dd MMM yyyy HH:mm:ss Z", java.util.Locale.US)
+                    .parse(pubDate.trim());
+        } catch (Exception e) {
+            return null;
+        }
+        if (when == null) return null;
+        java.util.Calendar day = java.util.Calendar.getInstance();
+        day.setTime(when);
+        java.util.Calendar today = java.util.Calendar.getInstance();
+        if (sameDay(day, today)) return "Сегодня";
+        today.add(java.util.Calendar.DAY_OF_YEAR, -1);
+        if (sameDay(day, today)) return "Вчера";
+        return new java.text.SimpleDateFormat("d MMMM",
+                new java.util.Locale("ru")).format(when);
+    }
+
+    private static boolean sameDay(java.util.Calendar a, java.util.Calendar b) {
+        return a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR)
+                && a.get(java.util.Calendar.DAY_OF_YEAR)
+                        == b.get(java.util.Calendar.DAY_OF_YEAR);
+    }
+
     private static String groupContext(Group g) {
         StringBuilder sb = new StringBuilder();
+        if (g.dayLabel != null) sb.append(g.dayLabel).append(" · ");
         sb.append(g.count).append(' ').append(newEpisodesWord(g.count));
         if (g.latestEpisode > 0) {
             sb.append(" · последняя: ").append(g.latestEpisode).append(" серия");

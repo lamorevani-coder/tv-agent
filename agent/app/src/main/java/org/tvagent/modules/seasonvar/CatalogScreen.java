@@ -35,12 +35,17 @@ public class CatalogScreen extends LinearLayout {
 
     private final ScreenHost host;
     private final LinearLayout panel;
+    private final android.widget.ScrollView panelScroll;
     private final TextView summary;
     private final FocusGrid grid;
     private final FocusLine focusLine;
     private final TextView endLabel;
     private final List<View> panelRows = new ArrayList<>();
-    private View lastChangedRow;
+    /** Index (not the View) of the row last changed: buildPanel()
+     *  recreates every row on each change, so a remembered View is
+     *  always detached and indexOf() on it always missed (the row
+     *  the empty state should refocus was never found). */
+    private int lastChangedIndex = 0;
 
     // Catalog filter state (mirrors the site's own filter axes).
     private String catOrigin = "all";
@@ -84,16 +89,32 @@ public class CatalogScreen extends LinearLayout {
         panelColumn.addView(heading);
         panel = new LinearLayout(ctx);
         panel.setOrientation(VERTICAL);
+        // The rows live in their own ScrollView (0.5.0, Vol's live
+        // photo of 0.4.9): the column used to lay nine fixed rows
+        // into the space the shell leaves after header and hint —
+        // the rows past the seventh were clipped by the column edge,
+        // the HD row landed exactly on the clip line and rendered
+        // as an empty chip, and «Субтитры» / «Сбросить фильтры»
+        // were unreachable. The panelScroll field existed since
+        // 0.4.x but was never wired. Rows are tighter now and the
+        // summary stays pinned under the scroller, always visible.
+        panelScroll = new android.widget.ScrollView(ctx);
+        panelScroll.setVerticalScrollBarEnabled(false);
+        panelScroll.setFocusable(false);
+        panelScroll.setClipChildren(true);
+        panelScroll.setClipToPadding(true);
+        panelScroll.addView(panel, new android.widget.FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         LayoutParams panelLp = new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        panelLp.topMargin = Theme.dp(ctx, 18);
-        panelColumn.addView(panel, panelLp);
+                LayoutParams.MATCH_PARENT, 0, 1f);
+        panelLp.topMargin = Theme.dp(ctx, 12);
+        panelColumn.addView(panelScroll, panelLp);
         summary = new TextView(ctx);
         Theme.applyHint(summary);
         summary.setFocusable(false);
         LayoutParams summaryLp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        summaryLp.topMargin = Theme.dp(ctx, 16);
+        summaryLp.topMargin = Theme.dp(ctx, 12);
         panelColumn.addView(summary, summaryLp);
         addView(panelColumn, new LayoutParams(Theme.dp(ctx, PANEL_W_DP),
                 LayoutParams.MATCH_PARENT));
@@ -264,12 +285,18 @@ public class CatalogScreen extends LinearLayout {
     private void addPanelRow(String label, RowAction action) {
         Context ctx = getContext();
         TextView row = new TextView(ctx);
-        row.setText(label);
+        // A row never renders label-less (0.5.0): every caller passes
+        // a composed "Name: value" string; if a future caller hands
+        // an empty one, the row shows its placeholder instead of
+        // the empty chip Vol photographed on 0.4.9.
+        row.setText(label == null || label.isEmpty() ? "Фильтр" : label);
+        row.setSingleLine(true);
+        row.setEllipsize(android.text.TextUtils.TruncateAt.END);
         Theme.style(row, Theme.SP_META, Theme.TEXT, false);
         row.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
                 Theme.BORDER, Theme.BORDER_DP));
-        row.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 11),
-                Theme.dp(ctx, 14), Theme.dp(ctx, 11));
+        row.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 8),
+                Theme.dp(ctx, 14), Theme.dp(ctx, 8));
         row.setFocusable(true);
         row.setFocusableInTouchMode(false);
         row.setClickable(true);
@@ -284,19 +311,31 @@ public class CatalogScreen extends LinearLayout {
         panelRows.add(row);
         LayoutParams lp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        if (panel.getChildCount() > 0) lp.topMargin = Theme.dp(ctx, 10);
+        if (panel.getChildCount() > 0) lp.topMargin = Theme.dp(ctx, 8);
         panel.addView(row, lp);
     }
 
     private boolean focusPanelRow(int index) {
         if (panelRows.isEmpty()) return false;
         View row = panelRows.get(Math.max(0, Math.min(index, panelRows.size() - 1)));
-        row.post(row::requestFocus);
+        row.post(() -> {
+            row.requestFocus();
+            // Rows below the fold are real views now (0.5.0): bring
+            // the focused one fully into the scroller's viewport.
+            if (panelScroll != null)
+                panelScroll.requestChildRectangleOnScreen(row,
+                        new android.graphics.Rect(0, 0, row.getWidth(),
+                                row.getHeight()), false);
+        });
         return true;
     }
 
     private void filtersChanged(View changedRow) {
-        lastChangedRow = changedRow;
+        // Resolve the index BEFORE buildPanel() recreates the rows:
+        // the remembered View itself is detached by the rebuild and
+        // indexOf() on it can never match again (0.5.0).
+        int idx = panelRows.indexOf(changedRow);
+        if (idx >= 0) lastChangedIndex = idx;
         buildPanel();      // row labels / country visibility follow state
         loadFirstPage();   // no «Показать» button (§3.2)
     }
@@ -368,23 +407,51 @@ public class CatalogScreen extends LinearLayout {
         summary.setText("Всего " + total + " · страница " + page + " из " + pages);
         // Blacklist (0.4.9): hidden serials leave the data before
         // the grid sees the page (indices stay consistent).
-        JSONArray items = LocalStore.withoutBlacklisted(
-                getContext(), cat.optJSONArray("items"));
+        JSONArray rawItems = cat.optJSONArray("items");
+        JSONArray items = LocalStore.withoutBlacklisted(getContext(), rawItems);
 
         if (!append) {
             grid.setTiles(items, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
             if (grid.getTileCount() == 0) {
-                endLabel.setText("По этим фильтрам ничего нет.");
+                if (page < pages) {
+                    // A whole first page hidden by the blacklist is
+                    // not an empty catalog (0.5.0, Qwen audit #3):
+                    // walk on to the next page instead of declaring
+                    // «ничего нет» while pages remain.
+                    endLabel.setVisibility(GONE);
+                    loadNextPage();
+                    enrichPage(items);
+                    return;
+                }
+                endLabel.setText(rawItems != null && rawItems.length() > 0
+                        && total > 0
+                        ? "Всё по этим фильтрам — в вашем чёрном списке."
+                        : "По этим фильтрам ничего нет.");
                 endLabel.setVisibility(VISIBLE);
-                // Empty result: focus returns to the panel (§3.2).
-                int row = lastChangedRow == null ? 0 : panelRows.indexOf(lastChangedRow);
-                focusPanelRow(Math.max(0, row));
+                // Empty result: focus returns to the panel (§3.2),
+                // to the row that was actually changed (0.5.0).
+                focusPanelRow(lastChangedIndex);
             } else {
                 endLabel.setVisibility(GONE);
                 grid.focusFirst();
             }
         } else {
+            int before = grid.getTileCount();
             grid.appendTiles(items); // focus and scroll untouched (§3.2)
+            if (grid.getTileCount() == before && page < pages) {
+                // The page contributed nothing visible — every item
+                // was blacklisted (0.5.0, Qwen audit #3). Before this
+                // fix the near-bottom trigger never re-armed here
+                // (the tile count did not change, and only the error
+                // branch re-armed), so the rest of the catalog was
+                // unreachable. Re-arm and walk on to the next page;
+                // the walk is bounded by `pages` and by each page
+                // being a separate service reply.
+                grid.rearmNearBottom();
+                loadNextPage();
+                enrichPage(items);
+                return;
+            }
         }
         if (page >= pages && grid.getTileCount() > 0) {
             endLabel.setText("Конец каталога");

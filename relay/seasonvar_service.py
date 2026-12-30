@@ -52,6 +52,7 @@ the public /premium page and are NOT verified until Vol's login is connected.
 import base64
 import hashlib
 import json
+import html as _html
 import os
 import re
 import sys
@@ -84,12 +85,30 @@ _opener = urllib.request.build_opener(
 _opener.addheaders = [("User-Agent", UA)]
 # The cookie jar and opener are shared by every handler thread
 # (ThreadingHTTPServer) and cookie mutation during concurrent opens
-# is not thread-safe, so all site access serializes on this lock
-# (0.4.9). Throughput is fine: most answers are cache hits and the
-# site itself is the bottleneck.
+# is not thread-safe, so the OPEN of every site request serializes
+# on this lock (0.4.9). Since 0.5.0 only the open is under the lock:
+# cookies are extracted and sent during open(), while the body read
+# that follows touches only that response's own stream — holding
+# the lock across the whole read (the pre-0.5.0 shape) let one slow
+# page serialize every other fetch behind it, and a resolve queued
+# behind two such reads outlived the player's whole budget
+# (Qwen audit #4). The catalog POST keeps its longer timeout: it
+# returns the site's whole filtered list in one body.
 _FETCH_LOCK = threading.Lock()
+FETCH_TIMEOUT = 15        # one page/playlist fetch (was 25)
+CATALOG_POST_TIMEOUT = 60  # the whole-list catalog POST, unchanged
 _logged_in = False
 _premium_until = None  # set only when a Premium date is actually seen
+
+
+def _unescape(text):
+    """Decode HTML entities in site text (0.5.0): the top/search
+    blocks carry titles like «Harry Potter and the
+    Philosopher&#039;s Stone» — the entity reached the TV verbatim.
+    Applied to title fields at parse time; None passes through."""
+    if text is None:
+        return None
+    return _html.unescape(text)
 
 
 def session_state():
@@ -130,7 +149,10 @@ def login():
         return False
     data = urllib.parse.urlencode({"login": user, "password": pw}).encode()
     req = urllib.request.Request(BASE + "/?mod=login", data=data)
-    _opener.open(req, timeout=25).read()
+    with _FETCH_LOCK:
+        resp = _opener.open(req, timeout=FETCH_TIMEOUT)
+    resp.read()
+    resp.close()
     _logged_in = True
     _detect_premium()
     return True
@@ -141,8 +163,9 @@ def fetch(url, referer=None):
     if referer:
         req.add_header("Referer", referer)
     with _FETCH_LOCK:
-        with _opener.open(req, timeout=25) as r:
-            return r.read().decode("utf-8", "replace")
+        resp = _opener.open(req, timeout=FETCH_TIMEOUT)
+    with resp:
+        return resp.read().decode("utf-8", "replace")
 
 
 # ------------------------------------------------------------- card meta
@@ -296,8 +319,8 @@ def get_search(query):
             seasons = re.search(r"Сезонов:\s*(\d+)", info)
             out.append({
                 "page_id": int(pid),
-                "title": links[0].strip() if links else "",
-                "title_en": links[1].strip() if len(links) > 1 else None,
+                "title": _unescape(links[0].strip()) if links else "",
+                "title_en": _unescape(links[1].strip()) if len(links) > 1 else None,
                 "seasons": int(seasons.group(1)) if seasons else None,
                 "url": BASE + href,
                 # Same small-variant trap as the top blocks (see
@@ -339,8 +362,8 @@ def _parse_search_wrap(html):
         poster = _canonical_poster(poster, int(m.group(2)))
         out.append({
             "page_id": int(m.group(2)),
-            "title": links[0].strip() if links else "",
-            "title_en": links[1].strip() if len(links) > 1 else None,
+            "title": _unescape(links[0].strip()) if links else "",
+            "title_en": _unescape(links[1].strip()) if len(links) > 1 else None,
             "seasons": int(seasons.group(1)) if seasons else None,
             "url": BASE + m.group(1),
             "poster": poster,
@@ -415,8 +438,8 @@ def get_soon():
             date = re.search(r"Ориентировочная дата выхода:\s*([\d.]+)", info)
             out.append({
                 "page_id": pid,
-                "title": links[0].strip() if links else "",
-                "title_en": links[1].strip() if len(links) > 1 else None,
+                "title": _unescape(links[0].strip()) if links else "",
+                "title_en": _unescape(links[1].strip()) if len(links) > 1 else None,
                 "url": BASE + href,
                 "poster": _canonical_poster(img, pid),
                 "date": ("Ориентировочная дата выхода: " + date.group(1))
@@ -514,8 +537,9 @@ def _fetch_catalog_list(origin, country, genre, year, sort,
     req = urllib.request.Request(BASE + "/index.php", data=data)
     req.add_header("Referer", BASE + "/")
     with _FETCH_LOCK:
-        with _opener.open(req, timeout=60) as r:
-            html = r.read().decode("utf-8", "replace")
+        resp = _opener.open(req, timeout=CATALOG_POST_TIMEOUT)
+    with resp:
+        html = resp.read().decode("utf-8", "replace")
     out, seen = [], set()
     for pid, href, title in re.findall(
             r'<a data-id="(\d+)" href="(/serial-[^"]+\.html)"[^>]*>\s*([^<]+?)\s*</a>',
@@ -526,7 +550,7 @@ def _fetch_catalog_list(origin, country, genre, year, sort,
         seen.add(pid)
         out.append({
             "page_id": pid,
-            "title": title.strip(),
+            "title": _unescape(title.strip()),
             "url": BASE + href,
             "poster": "https://cdn.svstat.net/oblojka/%d.jpg" % pid,
         })
@@ -743,7 +767,7 @@ def _parse_season_pages(html):
     return out
 
 
-def _fetch_serial(url, only_translation=None):
+def _fetch_serial(url, only_translation=None, first_only=False):
     def produce():
         html = fetch(url)
         title_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
@@ -774,10 +798,23 @@ def _fetch_serial(url, only_translation=None):
         # translation labels, when present in the page (tab names)
         labels = re.findall(r'data-translate="(\d+)"[^>]*>([^<]+)<', html)
         label_map = {k: v.strip() for k, v in labels}
+        # Which playlists to fetch (0.5.0): the card needs them all;
+        # a play resolve needs ONE — the named translation, or, when
+        # the caller named none and will take the first anyway
+        # (get_play), only the first. Before this, a translation-less
+        # resolve downloaded every voice's playlist (Qwen audit #10,
+        # the cheap half): N extra fetches inside the resolve budget.
+        keys = sorted(pl, key=lambda x: int(x))
+        if only_translation is not None:
+            wanted = str(only_translation)
+        elif first_only and keys:
+            wanted = str(keys[0])
+        else:
+            wanted = None
         translations = []
-        for key in sorted(pl, key=lambda x: int(x)):
+        for key in keys:
             episodes = []
-            if only_translation is None or str(key) == str(only_translation):
+            if wanted is None or str(key) == wanted:
                 plist_url = BASE + pl[key]
                 raw = fetch(plist_url, referer=url)
                 for ep in json.loads(raw):
@@ -894,7 +931,8 @@ def get_play(url, translation=None, episode=None):
     the site's secureMark rotates per visit, so a cached playlist is
     dead by the time the owner presses Play. Returns the same decoded
     mp4 URL the site's own Playerjs would play in this session."""
-    card = _fetch_serial(url, only_translation=translation)
+    card = _fetch_serial(url, only_translation=translation,
+                         first_only=translation is None)
     translations = card.get("translations") or []
     if not translations:
         raise ValueError("no_translations")

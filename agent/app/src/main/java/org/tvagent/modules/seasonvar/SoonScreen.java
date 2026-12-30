@@ -8,6 +8,10 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
+
 /** «Скоро на сайте» (0.4.9): the site's own upcoming list
  *  (/?mode=soon) — serials announced but not yet released, each with
  *  the site's own «Ориентировочная дата выхода» line, shown on the
@@ -105,9 +109,15 @@ public class SoonScreen extends LinearLayout {
                     grid.clearTiles();
                     status.setText("Список не загрузился. Проверьте соединение и попробуйте ещё раз.");
                     status.setVisibility(VISIBLE);
+                    // Only element on screen: keep it focusable so
+                    // the remote is never dead here (0.5.0).
+                    status.setFocusable(true);
+                    status.post(status::requestFocus);
                     return;
                 }
-                grid.setTiles(LocalStore.withoutBlacklisted(getContext(), result),
+                status.setFocusable(false);
+                JSONArray visible = LocalStore.withoutBlacklisted(getContext(), result);
+                grid.setTiles(visible,
                         Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
                 if (grid.getTileCount() == 0) {
                     status.setText("Сайт пока ничего не анонсировал.");
@@ -117,6 +127,47 @@ public class SoonScreen extends LinearLayout {
                     status.setVisibility(GONE);
                     grid.setVisibility(VISIBLE);
                     grid.focusFirst();
+                    enrichTiles(visible);
+                }
+            });
+        });
+    }
+
+    /** Cardmeta enrichment, the catalog's mechanism (0.5.0): same
+     *  reasoning as TopScreen — tiles must not depend on the
+     *  service meta cache's warmth at load time. */
+    private void enrichTiles(JSONArray items) {
+        if (items == null || items.length() == 0) return;
+        List<Integer> ids = new ArrayList<>();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            int id = it == null ? 0 : it.optInt("page_id", 0);
+            if (id > 0) ids.add(id);
+        }
+        if (ids.isEmpty()) return;
+        final int[] pageIds = new int[ids.size()];
+        for (int i = 0; i < ids.size(); i++) pageIds[i] = ids.get(i);
+        host.io().execute(() -> {
+            JSONObject map = null;
+            try {
+                JSONObject resp = SeasonvarClient.cardmeta(getContext(), pageIds);
+                map = resp.optJSONObject("cardmeta");
+                if (map == null) map = resp;
+            } catch (Exception ignored) {
+                return;
+            }
+            final JSONObject meta = map;
+            host.post(() -> {
+                Iterator<String> keys = meta.keys();
+                while (keys.hasNext()) {
+                    String key = keys.next();
+                    JSONObject block = meta.optJSONObject(key);
+                    if (block == null) continue;
+                    try {
+                        grid.enrichTile(Integer.parseInt(key), block);
+                    } catch (NumberFormatException ignored) {
+                        // Envelope keys ("ok", ...) are not page_ids.
+                    }
                 }
             });
         });

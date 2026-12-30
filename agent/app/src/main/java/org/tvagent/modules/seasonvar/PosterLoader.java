@@ -16,12 +16,11 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collections;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -82,9 +81,36 @@ public final class PosterLoader {
         }
     };
 
-    // URLs the CDN has no poster for (404/410) or that did not decode.
-    // Session-scoped only: on purpose never persisted, a poster may appear.
-    private final Set<String> negative = Collections.synchronizedSet(new HashSet<String>());
+    // URLs the CDN has no poster for (404/410) or that did not decode,
+    // mapped to the moment the entry expires. Never persisted (a poster
+    // may appear), and no longer session-permanent (0.5.0, Qwen audit
+    // #7): before this, one undecodable response blacklisted the URL
+    // until the process died — a poster fixed on the CDN side, or a
+    // decode that failed for a transient reason, never came back.
+    private static final long NEGATIVE_TTL_MS = 15 * 60 * 1000L;
+    private final Map<String, Long> negative = new LinkedHashMap<>();
+
+    private boolean isNegative(String url) {
+        synchronized (negative) {
+            Long until = negative.get(url);
+            if (until == null) return false;
+            if (System.currentTimeMillis() < until) return true;
+            negative.remove(url);
+            return false;
+        }
+    }
+
+    private void markNegative(String url) {
+        synchronized (negative) {
+            negative.put(url, System.currentTimeMillis() + NEGATIVE_TTL_MS);
+        }
+    }
+
+    // In-flight loads by memory key (0.5.0, Qwen audit #4): the same
+    // poster at the same size is fetched and decoded once; extra
+    // callers join the pending callback list instead of starting
+    // parallel downloads of identical bytes.
+    private final Map<String, List<Callback>> inFlight = new LinkedHashMap<>();
 
     public PosterLoader(Context ctx) {
         app = ctx.getApplicationContext();
@@ -125,7 +151,7 @@ public final class PosterLoader {
         if (view == null) return;
         final String effective = (url != null && !url.isEmpty()) ? url : posterUrlForPageId(pageId);
         view.setTag(effective);
-        if (effective == null || negative.contains(effective)) {
+        if (effective == null || isNegative(effective)) {
             showPlaceholder(view);
             return;
         }
@@ -151,7 +177,7 @@ public final class PosterLoader {
     /** Bitmap without a view (e.g. the details background atmosphere). */
     public void loadBitmap(String url, int pageId, int targetW, int targetH, Callback cb) {
         final String effective = (url != null && !url.isEmpty()) ? url : posterUrlForPageId(pageId);
-        if (effective == null || negative.contains(effective)) {
+        if (effective == null || isNegative(effective)) {
             if (cb != null) main.post(() -> cb.onPoster(null));
             return;
         }
@@ -164,6 +190,18 @@ public final class PosterLoader {
     }
 
     private void loadAsync(String url, int pageId, int targetW, int targetH, Callback cb) {
+        final String key = memoryKey(url, targetW, targetH);
+        synchronized (inFlight) {
+            List<Callback> pending = inFlight.get(key);
+            if (pending != null) {
+                // Same poster, same size, already loading: join it.
+                if (cb != null) pending.add(cb);
+                return;
+            }
+            List<Callback> first = new ArrayList<>();
+            if (cb != null) first.add(cb);
+            inFlight.put(key, first);
+        }
         io.execute(() -> {
             Bitmap bitmap = null;
             try {
@@ -182,25 +220,29 @@ public final class PosterLoader {
                         // the tile stayed a placeholder). One attempt,
                         // under the canonical URL's own cache key; a
                         // second 404 propagates and the ORIGINAL url is
-                        // what the negative set remembers.
+                        // what the negative cache remembers.
                         String canonical = posterUrlForPageId(pageId);
                         if (canonical == null || canonical.equals(url)
-                                || negative.contains(canonical)) throw nf;
+                                || isNegative(canonical)) throw nf;
                         bytes = fetch(canonical);
                         if (bytes != null) writeDisk(pageId, canonical, bytes);
                     }
                 }
                 if (bytes != null) bitmap = decodeSampled(bytes, targetW, targetH);
-                if (bytes != null && bitmap == null) negative.add(url); // undecodable: don't retry
+                if (bytes != null && bitmap == null) markNegative(url); // undecodable: retry after the TTL
             } catch (NotFound e) {
-                negative.add(url);
+                markNegative(url);
             } catch (Exception ignored) {
                 // Transient network failure: not negatively cached, the
                 // next time the tile is bound it may succeed.
             }
-            if (bitmap != null) memoryPut(memoryKey(url, targetW, targetH), bitmap);
+            if (bitmap != null) memoryPut(key, bitmap);
             final Bitmap result = bitmap;
-            if (cb != null) main.post(() -> cb.onPoster(result));
+            final List<Callback> done;
+            synchronized (inFlight) { done = inFlight.remove(key); }
+            if (done != null) main.post(() -> {
+                for (Callback c : done) c.onPoster(result);
+            });
         });
     }
 
@@ -245,7 +287,13 @@ public final class PosterLoader {
 
     private void writeDisk(int pageId, String url, byte[] bytes) {
         File f = diskFile(pageId, url);
-        File tmp = new File(diskDir, f.getName() + ".tmp");
+        // Unique temp name per write (0.5.0, Qwen audit #6): the pool
+        // has three threads and two writes for the same URL shared
+        // one ".tmp" name — interleaved bytes could be renamed into
+        // the cache as a corrupt poster.
+        File tmp = new File(diskDir, f.getName() + "."
+                + Thread.currentThread().getId() + "-"
+                + System.nanoTime() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(bytes);
             out.flush();

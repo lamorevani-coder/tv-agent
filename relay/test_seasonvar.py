@@ -431,9 +431,51 @@ class GetPlayTests(unittest.TestCase):
 
     def test_defaults_first_translation_first_episode(self):
         result, calls = self.play()
-        self.assertEqual(calls["playlist"], 2)
+        # 0.5.0: a translation-less resolve takes the first voice
+        # anyway, so only its playlist is downloaded (was 2 — every
+        # voice's playlist inside the resolve budget, Qwen audit).
+        self.assertEqual(calls["playlist"], 1)
         self.assertEqual(result["translation"], "0")
         self.assertEqual(result["episode_index"], 1)
+
+    def test_first_only_fetches_first_playlist(self):
+        fake_fetch, calls = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL, first_only=True)
+        self.assertEqual(calls["playlist"], 1)
+        by_key = {tr["key"]: tr for tr in card["translations"]}
+        self.assertEqual(len(by_key["0"]["episodes"]), 2)
+        self.assertEqual(by_key["1"]["episodes"], [])
+
+
+class FetchLockTests(unittest.TestCase):
+    def test_body_read_happens_outside_the_fetch_lock(self):
+        # 0.5.0: _FETCH_LOCK guards the cookie jar during open();
+        # the body read must NOT hold it, or one slow page keeps
+        # every other fetch (and the resolve budget) waiting.
+        lock_states = []
+
+        class Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                acquired = svc._FETCH_LOCK.acquire(blocking=False)
+                lock_states.append(acquired)
+                if acquired:
+                    svc._FETCH_LOCK.release()
+                return "ok".encode()
+
+        class Opener:
+            def open(self, req, timeout=None):
+                return Resp()
+
+        with patch.object(svc, "_opener", Opener()):
+            self.assertEqual(svc.fetch("https://seasonvar.ru/x"), "ok")
+        self.assertEqual(lock_states, [True])
 
 
 TOP_PAGE = """<html><body>
@@ -482,6 +524,25 @@ class GetTopTests(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             svc.get_top("year")
         self.assertEqual(str(cm.exception), "bad_period")
+
+    def test_html_entities_in_titles_are_decoded(self):
+        # Live data (0.5.0): the top page carries title_en with raw
+        # entities — «Harry Potter and the Philosopher&#039;s Stone»
+        # reached the TV verbatim. Parsers decode entities in title
+        # fields; the text itself is the site's own, unaltered
+        # beyond the decoding.
+        page = """<html><body>
+<div class="pgs-search-wrap">
+<a href="/serial-999005-hp.html" class="pst"><img src="//cdn.example/p5.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999005-hp.html">Гарри Поттер</a>
+<a href="/serial-999005-hp.html">Harry Potter and the Philosopher&#039;s Stone</a></div>
+</div>
+</body></html>"""
+        with patch.object(svc, "fetch", lambda url, referer=None: page):
+            items = svc.get_top("day")
+        self.assertEqual(items[0]["title_en"],
+                         "Harry Potter and the Philosopher's Stone")
+        self.assertEqual(items[0]["title"], "Гарри Поттер")
 
     def test_small_oblojka_poster_normalised_to_canonical(self):
         # Live defect (0.4.7 on TV): the top page's <img> for «Один за

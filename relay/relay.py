@@ -1105,17 +1105,25 @@ class Relay:
                                 "&translation=%s&episode=%s" % (
                                     host, re_quote(url), re_quote(tr_key), n)
                                 for n in next_numbers]
-                        media_args["next_titles"] = [
-                            (serial_title + " — " + str(n) + " серия").strip(" —")
-                            for n in next_numbers]
-                        media_args["next_keys"] = [
-                            "sv|%s|%s|%s" % (url, tr_key, n)
-                            for n in next_numbers]
-                        # The last queued episode ends this season.
-                        if last_is_series_final:
-                            media_args["next_final"] = True
-                        else:
-                            media_args["next_season_final"] = True
+                            media_args["next_titles"] = [
+                                (serial_title + " — " + str(n) + " серия").strip(" —")
+                                for n in next_numbers]
+                            media_args["next_keys"] = [
+                                "sv|%s|%s|%s" % (url, tr_key, n)
+                                for n in next_numbers]
+                            # The last queued episode ends this season.
+                            if last_is_series_final:
+                                media_args["next_final"] = True
+                            else:
+                                media_args["next_season_final"] = True
+                        # No Host — no queue can be composed (0.5.0,
+                        # Qwen audit): before this, the titles/keys
+                        # and the finale flags went out anyway, and
+                        # the player, holding an empty queue, announced
+                        # «последняя серия» while episodes remained.
+                        # With no queue the flags stay unset and the
+                        # player honestly says the next episode is
+                        # not prepared.
                     elif ep_no == total:
                         if last_is_series_final:
                             media_args["next_final"] = True
@@ -1602,7 +1610,12 @@ class Relay:
                     v = request.query.get(k)
                     if v:
                         params[k] = v
-                data = await asyncio.to_thread(seasonvar_api, "/api/play", params)
+                # 45 s, the command door's budget (0.5.0, Qwen audit
+                # #4): this door is what the player's next-episode
+                # resolve actually calls, and it used the 30 s
+                # default while the service behind it may spend
+                # 15+15 s fetching the season page and playlist.
+                data = await asyncio.to_thread(seasonvar_api, "/api/play", params, 45)
                 if data.get("ok") is False:
                     return web.json_response(
                         {"ok": False, "error": data.get("error") or "seasonvar_error"},

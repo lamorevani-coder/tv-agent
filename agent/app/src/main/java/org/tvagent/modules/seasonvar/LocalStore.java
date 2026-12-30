@@ -73,6 +73,7 @@ public final class LocalStore {
                                                   String poster, int pageId) {
         if (url == null || url.isEmpty()) return;
         JSONArray next = new JSONArray();
+        boolean built = false;
         try {
             JSONObject entry = new JSONObject()
                     .put("url", url)
@@ -85,8 +86,13 @@ public final class LocalStore {
                 JSONObject it = mine.optJSONObject(i);
                 if (it != null && !url.equals(it.optString("url"))) next.put(it);
             }
+            built = true;
         } catch (Exception ignored) { }
-        store(ctx).edit().putString(KEY_MY_SERIES, next.toString()).apply();
+        // Publish only a fully built array (0.5.0, Qwen audit #1):
+        // before this, a failure mid-build still wrote the partial
+        // `next` — one new entry and every older record lost.
+        if (built)
+            store(ctx).edit().putString(KEY_MY_SERIES, next.toString()).apply();
     }
 
     /** Add from a tile/serial JSONObject (url, title, poster, page_id). */
@@ -147,6 +153,7 @@ public final class LocalStore {
         String url = serial.optString("url", "");
         if (url.isEmpty()) return;
         JSONArray next = new JSONArray();
+        boolean built = false;
         try {
             JSONObject entry = new JSONObject()
                     .put("url", url)
@@ -161,8 +168,11 @@ public final class LocalStore {
                 JSONObject it = cur.optJSONObject(i);
                 if (it != null && !url.equals(it.optString("url"))) next.put(it);
             }
+            built = true;
         } catch (Exception ignored) { }
-        store(ctx).edit().putString(key, next.toString()).apply();
+        // Fully built or not written at all (0.5.0, Qwen audit #1).
+        if (built)
+            store(ctx).edit().putString(key, next.toString()).apply();
     }
 
     private static void listRemove(Context ctx, String key, String url) {
@@ -256,7 +266,16 @@ public final class LocalStore {
         if (url == null || url.isEmpty()) return;
         String tr = translation == null ? "0" : translation;
         JSONArray next = new JSONArray();
+        boolean built = false;
         try {
+            // Merge, not replace (0.5.0, Qwen audit #2): the short
+            // overload SeasonvarModule.saveResume calls arrives with
+            // pageId=0, poster=null, positionMs=-1 — "unknown", not
+            // "erase". Before this fix those unknowns overwrote the
+            // stored page_id, poster, episodes_total and resume
+            // position of the existing record at the very moment a
+            // relay play started the episode.
+            JSONObject old = getProgress(ctx, url);
             JSONObject entry = new JSONObject()
                     .put("url", url)
                     .put("title", title == null ? "" : title)
@@ -264,25 +283,52 @@ public final class LocalStore {
                     .put("episode", episode)
                     .put("episode_title", episodeTitle == null ? "" : episodeTitle)
                     .put("updated_at", System.currentTimeMillis());
-            if (pageId > 0) entry.put("page_id", pageId);
-            if (poster != null && !poster.isEmpty()) entry.put("poster", poster);
-            if (episodesTotal > 0) entry.put("episodes_total", episodesTotal);
-            if (positionMs >= 0) entry.put("position_ms", positionMs);
+            int keepPageId = pageId > 0 ? pageId
+                    : (old == null ? 0 : old.optInt("page_id", 0));
+            if (keepPageId > 0) entry.put("page_id", keepPageId);
+            String keepPoster = poster != null && !poster.isEmpty() ? poster
+                    : (old == null ? null : old.optString("poster", ""));
+            if (keepPoster != null && !keepPoster.isEmpty())
+                entry.put("poster", keepPoster);
+            int keepTotal = episodesTotal > 0 ? episodesTotal
+                    : (old == null ? 0 : old.optInt("episodes_total", 0));
+            if (keepTotal > 0) entry.put("episodes_total", keepTotal);
+            if (positionMs >= 0) {
+                entry.put("position_ms", positionMs);
+            } else if (old != null
+                    && tr.equals(old.optString("translation", ""))
+                    && episode == old.optInt("episode", 0)
+                    && old.has("position_ms")) {
+                // The saved position belongs to this very episode and
+                // translation; a start record for another episode or
+                // voice must not inherit it.
+                entry.put("position_ms", old.optLong("position_ms", 0));
+                if (old.has("duration_ms"))
+                    entry.put("duration_ms", old.optLong("duration_ms", 0));
+                if (old.has("position_finished"))
+                    entry.put("position_finished",
+                            old.optBoolean("position_finished", false));
+            }
             next.put(entry);
             JSONArray all = getAllProgress(ctx);
             for (int i = 0; i < all.length() && next.length() < MAX_PROGRESS; i++) {
                 JSONObject it = all.optJSONObject(i);
                 if (it != null && !url.equals(it.optString("url"))) next.put(it);
             }
+            built = true;
         } catch (Exception ignored) { }
-        store(ctx).edit()
-                .putString(KEY_PROGRESS, next.toString())
-                .putString("last_url", url)
-                .putString("last_title", title == null ? "" : title)
-                .putString("last_episode_title", episodeTitle == null ? "" : episodeTitle)
-                .putInt("last_episode", episode)
-                .putString("last_translation", tr)
-                .apply();
+        // One edit, only for a fully built array (0.5.0, Qwen
+        // audit #1): before this, a mid-build failure still wrote
+        // the partial list AND moved the last_* resume keys.
+        if (built)
+            store(ctx).edit()
+                    .putString(KEY_PROGRESS, next.toString())
+                    .putString("last_url", url)
+                    .putString("last_title", title == null ? "" : title)
+                    .putString("last_episode_title", episodeTitle == null ? "" : episodeTitle)
+                    .putInt("last_episode", episode)
+                    .putString("last_translation", tr)
+                    .apply();
     }
 
     /** Fold a player-reported position into the progress record
@@ -301,6 +347,7 @@ public final class LocalStore {
         JSONArray all = getAllProgress(ctx);
         JSONArray next = new JSONArray();
         boolean applied = false;
+        boolean built = false;
         try {
             for (int i = 0; i < all.length(); i++) {
                 JSONObject it = all.optJSONObject(i);
@@ -316,8 +363,11 @@ public final class LocalStore {
                 }
                 next.put(it);
             }
+            built = true;
         } catch (Exception ignored) { }
-        if (applied)
+        // Same rule as the other writers (0.5.0, Qwen audit #1):
+        // a half-copied list is never published.
+        if (applied && built)
             store(ctx).edit().putString(KEY_PROGRESS, next.toString()).apply();
     }
 

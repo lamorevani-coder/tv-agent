@@ -314,6 +314,7 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         else if (screen instanceof MySeriesScreen) ((MySeriesScreen) screen).focusEntry();
         else if (screen instanceof MyUpdatesScreen) ((MyUpdatesScreen) screen).focusEntry();
         else if (screen instanceof TopScreen) ((TopScreen) screen).focusEntry();
+        else if (screen instanceof SoonScreen) ((SoonScreen) screen).focusEntry();
         else if (screen instanceof CardScreen) ((CardScreen) screen).focusEntry();
     }
 }

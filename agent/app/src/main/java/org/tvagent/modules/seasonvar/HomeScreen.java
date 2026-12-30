@@ -45,6 +45,17 @@ public class HomeScreen extends LinearLayout {
     private final ScreenHost host;
     private final HorizontalScrollView chipStrip;
     private final ScrollView scroller;
+    // Hero «Продолжить» (0.5.0, Qwen wave 1 #2): one wide banner
+    // between the chip strip and the shelves, carrying the single
+    // best continue candidate. OK deep-links to the exact episode
+    // on the card — the same landing every other deep link uses.
+    private final LinearLayout hero;
+    private final android.widget.ImageView heroPoster;
+    private final TextView heroTitle;
+    private final TextView heroLine;
+    private String heroUrl = "";
+    private int heroEpisode = 0;
+    private String heroTranslation = "";
     private final LinearLayout continueSection;
     private final LinearLayout updatesSection;
     private final LinearLayout mySection;
@@ -100,6 +111,73 @@ public class HomeScreen extends LinearLayout {
         addView(chipStrip, new LayoutParams(
                 LayoutParams.MATCH_PARENT, Theme.dp(ctx, CHIP_STRIP_H_DP)));
 
+        // ---- hero «Продолжить»: built once, filled by refresh(),
+        // GONE when there is nothing to continue.
+        hero = new LinearLayout(ctx);
+        hero.setOrientation(HORIZONTAL);
+        hero.setGravity(Gravity.CENTER_VERTICAL);
+        hero.setFocusable(true);
+        hero.setFocusableInTouchMode(false);
+        hero.setClickable(true);
+        hero.setClipChildren(true);
+        hero.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                Theme.BORDER, Theme.BORDER_DP));
+        hero.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 10),
+                Theme.dp(ctx, 18), Theme.dp(ctx, 10));
+        heroPoster = new android.widget.ImageView(ctx);
+        heroPoster.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        heroPoster.setClickable(false);
+        heroPoster.setFocusable(false);
+        hero.addView(heroPoster, new LinearLayout.LayoutParams(
+                Theme.dp(ctx, 56), Theme.dp(ctx, 84)));
+        LinearLayout heroTexts = new LinearLayout(ctx);
+        heroTexts.setOrientation(VERTICAL);
+        heroTexts.setClickable(false);
+        heroTexts.setFocusable(false);
+        TextView heroLabel = new TextView(ctx);
+        heroLabel.setText("Продолжить");
+        Theme.style(heroLabel, Theme.SP_META, Theme.ACCENT, true);
+        heroLabel.setClickable(false);
+        heroLabel.setFocusable(false);
+        heroTexts.addView(heroLabel);
+        heroTitle = new TextView(ctx);
+        Theme.style(heroTitle, Theme.SP_SHELF_TITLE, Theme.TEXT, true);
+        heroTitle.setSingleLine(true);
+        heroTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heroTitle.setClickable(false);
+        heroTitle.setFocusable(false);
+        heroTexts.addView(heroTitle);
+        heroLine = new TextView(ctx);
+        Theme.applyMeta(heroLine);
+        heroLine.setSingleLine(true);
+        heroLine.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heroLine.setClickable(false);
+        heroLine.setFocusable(false);
+        heroTexts.addView(heroLine);
+        LinearLayout.LayoutParams heroTextsLp = new LinearLayout.LayoutParams(
+                0, LayoutParams.WRAP_CONTENT, 1f);
+        heroTextsLp.leftMargin = Theme.dp(ctx, 16);
+        hero.addView(heroTexts, heroTextsLp);
+        hero.setOnFocusChangeListener((v, hasFocus) -> hero.setBackground(hasFocus
+                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
+                : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                        Theme.BORDER, Theme.BORDER_DP)));
+        hero.setOnClickListener(v -> {
+            if (heroUrl.isEmpty()) return;
+            if (heroEpisode > 0)
+                host.openSerial(heroUrl, heroEpisode,
+                        heroTranslation.isEmpty() ? null : heroTranslation);
+            else host.openSerial(heroUrl);
+        });
+        hero.setVisibility(GONE);
+        LayoutParams heroLp = new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        heroLp.leftMargin = Theme.dp(ctx, Theme.OVERSCAN_X_DP);
+        heroLp.rightMargin = Theme.dp(ctx, Theme.OVERSCAN_X_DP);
+        heroLp.topMargin = Theme.dp(ctx, 4);
+        heroLp.bottomMargin = Theme.dp(ctx, 4);
+        addView(hero, heroLp);
+
         // ---- shelves, the whole screen scrolls vertically (§3.1)
         scroller = new ScrollView(ctx);
         scroller.setVerticalScrollBarEnabled(false);
@@ -146,6 +224,7 @@ public class HomeScreen extends LinearLayout {
         Context ctx = getContext();
         host.refreshSession(null); // the shell header shows the label
 
+        fillHero();
         shelves.clear();
         updatesShelf = null;
         continueShelf = null;
@@ -162,6 +241,56 @@ public class HomeScreen extends LinearLayout {
                 "«Хочу посмотреть» пусто — удерживайте OK на плитке, чтобы добавить.");
         loadUpdates();
         post(this::focusEntry);
+    }
+
+    /** The hero's candidate (0.5.0): the most recent progress
+     *  record (getAllProgress is newest-first). A record left
+     *  finished points at the NEXT episode when the season is
+     *  known to continue; a mid-episode record points at itself
+     *  with its «с M:SS» point. No record — no hero. All fields
+     *  are the record's own; the translation label is not stored
+     *  locally, so the line names episode and point only. */
+    private void fillHero() {
+        Context ctx = getContext();
+        heroUrl = "";
+        heroEpisode = 0;
+        heroTranslation = "";
+        JSONObject best = null;
+        JSONArray all = LocalStore.getAllProgress(ctx);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject it = all.optJSONObject(i);
+            if (it != null && it.optInt("episode", 0) > 0
+                    && !it.optString("url", "").isEmpty()) { best = it; break; }
+        }
+        if (best == null) {
+            hero.setVisibility(GONE);
+            return;
+        }
+        int episode = best.optInt("episode", 0);
+        boolean finished = best.optBoolean("position_finished", false);
+        int total = best.optInt("episodes_total", 0);
+        int target = episode;
+        if (finished && (total <= 0 || episode < total)) target = episode + 1;
+        heroUrl = best.optString("url", "");
+        heroEpisode = target;
+        heroTranslation = best.optString("translation", "");
+        heroTitle.setText(best.optString("title", ""));
+        StringBuilder line = new StringBuilder();
+        line.append(target).append(" серия");
+        String epTitle = best.optString("episode_title", "");
+        if (target == episode && !epTitle.isEmpty())
+            line.append(" · ").append(epTitle);
+        long pos = best.optLong("position_ms", 0);
+        if (target == episode && !finished && pos > 0)
+            line.append(" · с ").append(
+                    org.tvagent.PlayerActivity.formatTime(pos));
+        heroLine.setText(line.toString());
+        String poster = best.optString("poster", "");
+        PosterLoader.get(ctx).load(heroPoster,
+                poster.isEmpty() ? null : poster,
+                best.optInt("page_id", 0),
+                Theme.dp(ctx, 56), Theme.dp(ctx, 84));
+        hero.setVisibility(VISIBLE);
     }
 
     private void loadUpdates() {
@@ -387,9 +516,23 @@ public class HomeScreen extends LinearLayout {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int key = event.getKeyCode();
             View focused = findFocus();
-            if (key == KeyEvent.KEYCODE_DPAD_DOWN && chips.contains(focused)
-                    && !shelves.isEmpty() && shelves.get(0).restoreFocus())
-                return true;
+            boolean heroShown = hero.getVisibility() == VISIBLE;
+            if (focused == hero) {
+                if (key == KeyEvent.KEYCODE_DPAD_UP) return focusChip(lastChip);
+                if (key == KeyEvent.KEYCODE_DPAD_DOWN
+                        && !shelves.isEmpty() && shelves.get(0).restoreFocus())
+                    return true;
+                if (key == KeyEvent.KEYCODE_DPAD_DOWN) return true; // nowhere below
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN && chips.contains(focused)) {
+                if (heroShown) {
+                    hero.post(hero::requestFocus);
+                    scroller.smoothScrollTo(0, 0);
+                    return true;
+                }
+                if (!shelves.isEmpty() && shelves.get(0).restoreFocus())
+                    return true;
+            }
             FocusGrid grid = gridOf(focused);
             if (grid != null && (key == KeyEvent.KEYCODE_DPAD_UP
                     || key == KeyEvent.KEYCODE_DPAD_DOWN)) {
@@ -399,6 +542,11 @@ public class HomeScreen extends LinearLayout {
                 int pos = shelves.indexOf(grid);
                 if (key == KeyEvent.KEYCODE_DPAD_UP && index < cols) {
                     if (pos > 0 && shelves.get(pos - 1).restoreFocus()) return true;
+                    if (heroShown) {
+                        hero.post(hero::requestFocus);
+                        scroller.smoothScrollTo(0, 0);
+                        return true;
+                    }
                     return focusChip(lastChip);
                 }
                 if (key == KeyEvent.KEYCODE_DPAD_DOWN && count > 0
