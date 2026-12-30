@@ -338,6 +338,48 @@ class FetchSerialTests(unittest.TestCase):
             svc._fetch_serial(SERIAL_URL)
         self.assertEqual(calls["playlist"], 2)
 
+    def test_season_pages_parsed_from_seaslist(self):
+        # The season switcher block of a season page (live shape,
+        # serial-50601 «Невский»): one anchor per season of the same
+        # serial; the current season's anchor carries a <span> with
+        # the air date and must still parse. Links to OTHER serials
+        # elsewhere on the page are not seasons and must not leak in.
+        seaslist = """
+<div class="pgs-seaslist">
+  <ul class="tabs-title one"><li><strong>Сезоны</strong></li></ul>
+  <ul class="tabs-result">
+    <li class="act">
+      <h2><a href="/serial-11111-test-1.html">Сериал Тестовый 1 сезон </a></h2>
+      <h2><a href="/serial-51864-test.html"> >>> Сериал Тестовый 2 сезон
+        <span>(01.01.2026 5-6 серия из 12)</span></a></h2>
+      <h2><a href="/serial-33333-test-3.html">Сериал Тестовый 3 сезон </a></h2>
+    </li>
+  </ul>
+</div>
+<div class="recom"><a href="/serial-44444-other.html">Сериал Чужой 9 сезон</a></div>
+"""
+        page = SERIAL_PAGE.replace("</body></html>", seaslist + "</body></html>")
+        fake_fetch, _ = make_fake_fetch(page)
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL)
+        self.assertEqual(card["season_pages"], [
+            {"season": 1, "page_id": 11111,
+             "url": "https://seasonvar.ru/serial-11111-test-1.html"},
+            {"season": 2, "page_id": 51864,
+             "url": "https://seasonvar.ru/serial-51864-test.html"},
+            {"season": 3, "page_id": 33333,
+             "url": "https://seasonvar.ru/serial-33333-test-3.html"},
+        ])
+        # SERIAL_URL's own page id (51864, data-id-season) is season 2.
+        self.assertEqual(card["season_number"], 2)
+
+    def test_no_seaslist_no_season_pages(self):
+        fake_fetch, _ = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL)
+        self.assertNotIn("season_pages", card)
+        self.assertNotIn("season_number", card)
+
     def test_serial_by_url_normalizes_cache_key(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -438,6 +480,62 @@ class GetTopTests(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             svc.get_top("year")
         self.assertEqual(str(cm.exception), "bad_period")
+
+    def test_small_oblojka_poster_normalised_to_canonical(self):
+        # Live defect (0.4.7 on TV): the top page's <img> for «Один за
+        # всех» (51841) is oblojka/small/51841.jpg, which the CDN
+        # answers 404; the canonical oblojka/51841.jpg is a live JPEG.
+        # The service must serve the canonical address, and must not
+        # touch posters that are not oblojka URLs at all.
+        page = """<html><body>
+<div class="pgs-search-wrap">
+<a href="/serial-999003-gamma.html" class="pst"><img src="//cdn.svstat.net/oblojka/small/999003.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999003-gamma.html">Гамма</a></div>
+</div>
+<div class="pgs-search-wrap">
+<a href="/serial-999004-delta.html" class="pst"><img src="//cdn.svstat.net/oblojka/999004.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999004-delta.html">Дельта</a></div>
+</div>
+</body></html>"""
+        with patch.object(svc, "fetch", lambda url, referer=None: page):
+            items = svc.get_top("week")
+        self.assertEqual(items[0]["poster"],
+                         "https://cdn.svstat.net/oblojka/999003.jpg")
+        self.assertEqual(items[1]["poster"],
+                         "https://cdn.svstat.net/oblojka/999004.jpg")
+        # The pre-existing fixture proves non-oblojka hosts pass through.
+        with patch.object(svc, "fetch", lambda url, referer=None: TOP_PAGE):
+            items = svc.get_top("day")
+        self.assertEqual(items[0]["poster"], "https://cdn.example/p1.jpg")
+
+
+class GetSearchTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for target, value in (("CACHE_DIR", tmp.name),
+                              ("_meta_cache", _NoMeta())):
+            p = patch.object(svc, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_search_small_oblojka_poster_normalised(self):
+        # Search <img> tags carry the same oblojka/small/ variant as
+        # the top blocks; get_search has its own parse and must
+        # normalise through the same helper (0.4.8 regression: the
+        # first 0.4.8 deploy normalised only _parse_search_wrap and
+        # live /api/search kept serving small/ URLs).
+        page = """<html><body>
+<a href="/serial-999005-eps.html" class="pst"><img src="//cdn.svstat.net/oblojka/small/999005.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999005-eps.html">Эпсилон</a> Сезонов: 4</div>
+</body></html>"""
+        with patch.object(svc, "fetch", lambda url, referer=None: page):
+            items = svc.get_search("эпсилон")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["page_id"], 999005)
+        self.assertEqual(items[0]["poster"],
+                         "https://cdn.svstat.net/oblojka/999005.jpg")
+        self.assertEqual(items[0]["seasons"], 4)
 
 
 if __name__ == "__main__":

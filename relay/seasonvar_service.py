@@ -263,7 +263,12 @@ def get_search(query):
                 "title_en": links[1].strip() if len(links) > 1 else None,
                 "seasons": int(seasons.group(1)) if seasons else None,
                 "url": BASE + href,
-                "poster": ("https:" + img) if img.startswith("//") else img,
+                # Same small-variant trap as the top blocks (see
+                # _canonical_poster): search <img> tags are keyed by
+                # oblojka/small/<id>.jpg, which the CDN may 404.
+                "poster": _canonical_poster(
+                    ("https:" + img) if img.startswith("//") else img,
+                    int(pid)),
             })
         return out
     items = cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
@@ -292,16 +297,35 @@ def _parse_search_wrap(html):
         seasons = re.search(r"Сезонов:\s*(\d+)", info) or re.search(
             r"\((\d+)\s+сезон[а-я]*\)", info)
         poster = img.group(1) if img else None
+        if poster and poster.startswith("//"):
+            poster = "https:" + poster
+        poster = _canonical_poster(poster, int(m.group(2)))
         out.append({
             "page_id": int(m.group(2)),
             "title": links[0].strip() if links else "",
             "title_en": links[1].strip() if len(links) > 1 else None,
             "seasons": int(seasons.group(1)) if seasons else None,
             "url": BASE + m.group(1),
-            "poster": ("https:" + poster) if poster and poster.startswith("//")
-                      else poster,
+            "poster": poster,
         })
     return out
+
+
+def _canonical_poster(poster, page_id):
+    """The search/top blocks key their <img> by the oblojka SMALL
+    variant (oblojka/small/<id>.jpg) -- and that variant is not
+    guaranteed to exist: live check 2026-12-30, serial 51841
+    («Один за всех»): oblojka/small/51841.jpg -> 404 while
+    oblojka/51841.jpg -> 200 (50 052 B JPEG). The TV used the small
+    URL as-is, the CDN answered 404 and the tile stayed a plain
+    placeholder. Every oblojka URL is therefore normalised to the
+    canonical address the site itself keys by page id -- the same
+    URL the catalog and /api/card already serve. Non-oblojka URLs
+    (another host, another path) pass through untouched."""
+    if poster and page_id and re.match(
+            r"^(?:https?:)?//cdn\.svstat\.net/oblojka/", poster):
+        return "https://cdn.svstat.net/oblojka/%d.jpg" % page_id
+    return poster
 
 
 def get_top(period="day"):
@@ -570,6 +594,49 @@ def _parse_serial_info(html):
     return info
 
 
+def _parse_season_pages(html):
+    """The season switcher of a season page: <div class="pgs-seaslist">
+    holds a tabs-result list with one anchor per season OF THE SAME
+    serial («Сериал Невский 1 сезон», «... 2 сезон», ...; the current
+    season's anchor additionally carries a <span> with the air date).
+    Verified live 2026-12-30 on serial-50601 (Невский, 8 seasons:
+    page ids 13464, 16964, 21510, 25049, 32012, 35997, 41848, 50601).
+    Only anchors inside that block are read -- the page links other
+    serials elsewhere (recommendations) and those are not seasons.
+    The season number is the LAST «N сезон» of the anchor text (the
+    serial's own name may contain the word too). Returns a list of
+    {season, page_id, url} sorted by season, [] when the block is
+    absent (single-season serials have no switcher)."""
+    i = html.find("pgs-seaslist")
+    if i < 0:
+        return []
+    seg = html[i:]
+    j = seg.find("tabs-result")
+    if j < 0:
+        return []
+    seg = seg[j:]
+    end = seg.find("</ul>")
+    if end >= 0:
+        seg = seg[:end]
+    out = []
+    seen = set()
+    for m in re.finditer(
+            r'<a href="(/serial-(\d+)-[^"]+\.html)"[^>]*>(.*?)</a>',
+            seg, re.S):
+        text = re.sub(r"<[^>]+>", " ", m.group(3))
+        nums = re.findall(r"(\d+)\s*сезон", text)
+        if not nums:
+            continue
+        season = int(nums[-1])
+        if season in seen:
+            continue
+        seen.add(season)
+        out.append({"season": season, "page_id": int(m.group(2)),
+                    "url": BASE + m.group(1)})
+    out.sort(key=lambda s: s["season"])
+    return out
+
+
 def _fetch_serial(url, only_translation=None):
     def produce():
         html = fetch(url)
@@ -631,6 +698,19 @@ def _fetch_serial(url, only_translation=None):
             "session": session_state(),
             "translations": translations,
         }
+        # Season switcher (0.4.8): every season page of this serial,
+        # so the card can offer a season choice; season_number marks
+        # THIS page's season when the block names it (matched by the
+        # page's own season id).
+        season_pages = _parse_season_pages(html)
+        if season_pages:
+            result["season_pages"] = season_pages
+            if season_id:
+                sid = int(season_id.group(1))
+                for p in season_pages:
+                    if p["page_id"] == sid:
+                        result["season_number"] = p["season"]
+                        break
         result.update(_parse_serial_info(html))
         return result
     return produce()
