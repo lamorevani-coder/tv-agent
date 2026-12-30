@@ -28,6 +28,20 @@ TOOLTIP_NO_RATINGS = """<div class="serialinfo">
 <p>Вышел: 2024</p>
 </div>"""
 
+TOOLTIP_EXTENDED = """<div class="serialinfo">
+<p>Описание сериала одной строкой.</p>
+<p>Оригинал: The Example</p>
+<p>Жанр: драма, детектив</p>
+<p>Страна: США</p>
+<p>Вышел: 2021</p>
+<p>В ролях: Актёр Один, Актёр Два, Актёр Три</p>
+<p>Режиссер: Иван Иванов</p>
+<p>Ограничение: 18+</p>
+<p>Сезонов: 3</p>
+<p>IMDB: 7.20 (25 000)</p>
+<p>КиноПоиск: 5.81, 771 голосов</p>
+</div>"""
+
 
 class ParseTest(unittest.TestCase):
     def test_full_tooltip(self):
@@ -45,6 +59,26 @@ class ParseTest(unittest.TestCase):
         self.assertNotIn("imdb", meta)
         self.assertNotIn("kinopoisk", meta)
         self.assertEqual(meta["year"], 2024)
+        self.assertNotIn("actors", meta)
+        self.assertNotIn("director", meta)
+        self.assertNotIn("age_limit", meta)
+        self.assertNotIn("seasons", meta)
+        self.assertNotIn("imdb_votes", meta)
+
+    def test_extended_tooltip(self):
+        meta = parse_serialinfo(TOOLTIP_EXTENDED)
+        self.assertEqual(meta["actors"],
+                         ["Актёр Один", "Актёр Два", "Актёр Три"])
+        self.assertEqual(meta["director"], "Иван Иванов")
+        self.assertEqual(meta["age_limit"], "18+")
+        self.assertEqual(meta["seasons"], 3)
+        self.assertEqual(meta["imdb"], 7.2)
+        self.assertEqual(meta["kinopoisk"], 5.81)
+        self.assertEqual(meta["imdb_votes"], "25 000 оценок")
+        self.assertEqual(meta["kinopoisk_votes"], "771 оценка")
+        # Pre-existing fields keep working alongside the new ones.
+        self.assertEqual(meta["title_en"], "The Example")
+        self.assertEqual(meta["year"], 2021)
 
 
 class CardmetaFlowTest(unittest.TestCase):

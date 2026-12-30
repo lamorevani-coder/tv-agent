@@ -10,6 +10,7 @@ Android module renders:
 
   GET /api/updates            -> today's updates (RSS, cached)
   GET /api/search?q=<text>    -> [{id, title, url, poster}]
+  GET /api/top?period=day|week|month -> site top, same item shape
   GET /api/card?url=..[&page_id=..] -> serial card + serialinfo meta, flat
   GET /api/cardmeta?ids=1,2,.. -> ready-cache meta map (enqueues the rest)
   GET /api/serial/<page-id>   -> card: meta + translations + episodes
@@ -47,6 +48,7 @@ Premium differences (HD/FullHD variants, no preroll ads, downloads) are per
 the public /premium page and are NOT verified until Vol's login is connected.
 """
 import base64
+import hashlib
 import json
 import os
 import re
@@ -182,11 +184,37 @@ def _meta_for_card(page_id):
         return {}
 
 
+def _format_votes(count):
+    """25000 -> '25 000 оценок', 771 -> '771 оценка' (Russian plurals)."""
+    n = int(count)
+    grouped = "{:,}".format(n).replace(",", " ")
+    if 11 <= n % 100 <= 14:
+        word = "оценок"
+    elif n % 10 == 1:
+        word = "оценка"
+    elif 2 <= n % 10 <= 4:
+        word = "оценки"
+    else:
+        word = "оценок"
+    return "%s %s" % (grouped, word)
+
+
 def cached(key, ttl, producer):
-    path = os.path.join(CACHE_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", key))
+    # The filename is a readable ASCII prefix plus a hash of the FULL
+    # key: sanitising alone collided distinct keys whose non-ASCII
+    # characters all became "_" ("дюна"/"окно", "Куба"/"Перу").
+    is_json = key.endswith(".json")
+    base_key = key[:-len(".json")] if is_json else key
+    prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", base_key)[:24] or "cache"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    filename = prefix + "-" + digest + (".json" if is_json else "")
+    path = os.path.join(CACHE_DIR, filename)
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < ttl:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass  # corrupt/truncated entry is a cache miss, not an error
     data = producer()
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
@@ -239,6 +267,52 @@ def get_search(query):
             })
         return out
     items = cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
+    return [_with_meta(item, source_wins=True) for item in items]
+
+
+# -------------------------------------------------------------------- top
+TOP_PERIODS = {"day": 1, "week": 7, "month": 31}
+
+
+def _parse_search_wrap(html):
+    """Items from .pgs-search-wrap blocks (search/top markup), in the
+    page's own order. The top page's 1080/HD/CC/RU marks are filter
+    checkboxes, not per-card badges -- they are not parsed here."""
+    anchors = list(re.finditer(
+        r'<a href="(/serial-(\d+)-[^"]+\.html)"[^>]*>\s*<img', html))
+    out = []
+    for i, m in enumerate(anchors):
+        end = anchors[i + 1].start() if i + 1 < len(anchors) else len(html)
+        segment = html[m.start():end]
+        img = re.search(r'<img[^>]+src="([^"]*)"', segment)
+        info_m = re.search(
+            r'<div class="pgs-search-info">(.*?)</div>', segment, re.S)
+        info = info_m.group(1) if info_m else ""
+        links = re.findall(r'<a href="[^"]+">([^<]+)</a>', info)
+        seasons = re.search(r"Сезонов:\s*(\d+)", info) or re.search(
+            r"\((\d+)\s+сезон[а-я]*\)", info)
+        poster = img.group(1) if img else None
+        out.append({
+            "page_id": int(m.group(2)),
+            "title": links[0].strip() if links else "",
+            "title_en": links[1].strip() if len(links) > 1 else None,
+            "seasons": int(seasons.group(1)) if seasons else None,
+            "url": BASE + m.group(1),
+            "poster": ("https:" + poster) if poster and poster.startswith("//")
+                      else poster,
+        })
+    return out
+
+
+def get_top(period="day"):
+    if period not in TOP_PERIODS:
+        raise ValueError("bad_period")
+
+    def produce():
+        html = fetch(BASE + "/?mode=top&period=%d" % TOP_PERIODS[period])
+        return _parse_search_wrap(html)
+
+    items = cached("top_" + period + ".json", CACHE_TTL, produce)
     return [_with_meta(item, source_wins=True) for item in items]
 
 
@@ -446,7 +520,57 @@ def _clean_serial_title(raw):
     return t.strip()
 
 
-def _fetch_serial(url):
+def _parse_serial_info(html):
+    """Info block of a season page (verified live 2026-12-30 on
+    serial-51864). Only fields actually parsed appear in the result."""
+    info = {}
+    am = re.search(
+        r'<div[^>]*class="[^"]*pgs-sinfo-actor[^"]*"[^>]*>(.*?)</div>',
+        html, re.S)
+    if am:
+        actors, seen = [], set()
+        for raw in re.findall(r"<a[^>]*>(.*?)</a>", am.group(1), re.S):
+            name = re.sub(r"<[^>]+>", "", raw).strip()
+            if name and name not in seen:
+                seen.add(name)
+                actors.append(name)
+        if actors:
+            info["actors"] = actors
+    dm = re.search(r"Режиссер:\s*<span[^>]*>(.*?)</span>", html, re.S)
+    if dm:
+        director = re.sub(r"<[^>]+>", "", dm.group(1))
+        director = re.sub(r"\s*,\s*", ", ", re.sub(r"\s+", " ", director)).strip(" ,")
+        if director:
+            info["director"] = director
+    agem = re.search(r"Ограничение:\s*<span[^>]*>(.*?)</span>", html, re.S)
+    if agem:
+        age = re.sub(r"<[^>]+>", "", agem.group(1)).strip()
+        if age:
+            info["age_limit"] = age
+    for block in re.findall(
+            r'<div class="pgs-sinfo_list rating">(.*?)</div>', html, re.S):
+        rm = re.search(
+            r"(IMDB|IMDb|КиноПоиск|Кинопоиск)\s*:\s*<span[^>]*>\s*([\d.,]+)\s*</span>",
+            block)
+        if not rm:
+            continue
+        is_imdb = rm.group(1).lower().startswith("imdb")
+        field = "imdb" if is_imdb else "kinopoisk"
+        try:
+            info[field] = float(rm.group(2).replace(",", "."))
+        except ValueError:
+            pass
+        vm = re.search(
+            r'<i[^>]*title="Количество голосов"[^>]*>\s*([\d\s]+?)\s*</i>',
+            block)
+        if vm:
+            digits = re.sub(r"\D", "", vm.group(1))
+            if digits:
+                info[field + "_votes"] = _format_votes(int(digits))
+    return info
+
+
+def _fetch_serial(url, only_translation=None):
     def produce():
         html = fetch(url)
         title_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
@@ -479,17 +603,18 @@ def _fetch_serial(url):
         label_map = {k: v.strip() for k, v in labels}
         translations = []
         for key in sorted(pl, key=lambda x: int(x)):
-            plist_url = BASE + pl[key]
-            raw = fetch(plist_url, referer=url)
             episodes = []
-            for ep in json.loads(raw):
-                episodes.append({
-                    "id": ep.get("id"),
-                    "title": re.sub(r"<[^>]+>", " ", ep.get("title", "")).strip(),
-                    "file": _decode_playerjs_file(ep.get("file", "")),
-                    "files": _decode_playerjs_files(ep.get("file", "")),
-                    "subtitle": ep.get("subtitle") or None,
-                })
+            if only_translation is None or str(key) == str(only_translation):
+                plist_url = BASE + pl[key]
+                raw = fetch(plist_url, referer=url)
+                for ep in json.loads(raw):
+                    episodes.append({
+                        "id": ep.get("id"),
+                        "title": re.sub(r"<[^>]+>", " ", ep.get("title", "")).strip(),
+                        "file": _decode_playerjs_file(ep.get("file", "")),
+                        "files": _decode_playerjs_files(ep.get("file", "")),
+                        "subtitle": ep.get("subtitle") or None,
+                    })
             tr = {"key": key, "episodes": episodes}
             if label_map.get(key):
                 # No explicit JSON null: Android's org.json optString
@@ -497,7 +622,7 @@ def _fetch_serial(url):
                 # client showed as a translation chip (0.4.3, live).
                 tr["label"] = label_map[key]
             translations.append(tr)
-        return {
+        result = {
             "title": title,
             "url": url,
             "season_id": int(season_id.group(1)) if season_id else None,
@@ -506,12 +631,15 @@ def _fetch_serial(url):
             "session": session_state(),
             "translations": translations,
         }
+        result.update(_parse_serial_info(html))
+        return result
     return produce()
 
 
 def get_serial_by_url(url):
-    slug = re.sub(r"[^A-Za-z0-9_.-]", "_", url.rsplit("/", 1)[-1])
-    return cached("serial_" + slug + ".json", CACHE_TTL, lambda: _fetch_serial(url))
+    normalized = re.sub(r"/+$", "", (url or "").split("#", 1)[0].split("?", 1)[0])
+    return cached("serial|" + normalized, CACHE_TTL,
+                  lambda: _fetch_serial(normalized))
 
 
 # ------------------------------------------------------------------- card
@@ -522,8 +650,11 @@ def get_card(url=None, page_id=None):
     parsed out of the url."""
     if not url:
         raise ValueError("url_required")
-    if page_id is None or page_id == "":
-        page_id = _page_id_from_url(url)
+    url_page_id = _page_id_from_url(url)
+    if url_page_id is not None:
+        page_id = url_page_id  # the URL wins over a passed page_id
+    elif page_id is None or page_id == "":
+        page_id = None
     else:
         try:
             page_id = int(page_id)
@@ -577,7 +708,7 @@ def get_play(url, translation=None, episode=None):
     the site's secureMark rotates per visit, so a cached playlist is
     dead by the time the owner presses Play. Returns the same decoded
     mp4 URL the site's own Playerjs would play in this session."""
-    card = _fetch_serial(url)
+    card = _fetch_serial(url, only_translation=translation)
     translations = card.get("translations") or []
     if not translations:
         raise ValueError("no_translations")
@@ -587,6 +718,8 @@ def get_play(url, translation=None, episode=None):
             if str(tr.get("key")) == str(translation):
                 chosen = tr
                 break
+        if chosen is None:
+            raise ValueError("unknown_translation")
     if chosen is None:
         chosen = translations[0]
     episodes = chosen.get("episodes") or []
@@ -603,10 +736,10 @@ def get_play(url, translation=None, episode=None):
                 idx = int(episode)
                 if 1 <= idx <= len(episodes):
                     ep = episodes[idx - 1]
-                elif 0 <= idx < len(episodes):
-                    ep = episodes[idx]
             except (TypeError, ValueError):
                 ep = None
+        if ep is None:
+            raise ValueError("unknown_episode")
     if ep is None:
         ep = episodes[0]
     candidates = ep.get("files") or ([ep["file"]] if ep.get("file") else [])
@@ -627,6 +760,7 @@ def get_play(url, translation=None, episode=None):
             ep_index = i + 1
             break
     return {
+        "url": url,
         "file": file_chosen,
         "source_count": len(candidates),
         "source_chosen": file_idx,
@@ -704,6 +838,10 @@ class Handler(BaseHTTPRequestHandler):
                     sort=(qs.get("sort") or ["added"])[0],
                     page=(qs.get("page") or ["1"])[0])
                 self._json({"ok": True, "catalog": cat})
+            elif u.path == "/api/top":
+                period = (qs.get("period") or ["day"])[0]
+                self._json({"ok": True, "period": period,
+                            "items": get_top(period)})
             elif u.path == "/api/search":
                 q = (qs.get("q") or [""])[0]
                 if not q:

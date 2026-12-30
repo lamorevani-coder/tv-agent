@@ -16,6 +16,7 @@ TTL = 7 * 24 * 3600
 _LABELS = [
     "Оригинал", "Альтернативное название", "Жанр", "Страна",
     "Вышел", "IMDB", "IMDb", "КиноПоиск", "Кинопоиск",
+    "В ролях", "Режиссер", "Режиссёр", "Ограничение", "Сезонов",
 ]
 _LABEL_ALT = "|".join(re.escape(x) for x in _LABELS)
 _BLOCK_RE = re.compile(
@@ -52,6 +53,35 @@ def _rating(value):
     return float(m.group(0).replace(",", ".")) if m else None
 
 
+def _format_votes(count):
+    """25000 -> '25 000 оценок', 771 -> '771 оценка' (Russian plurals)."""
+    n = int(count)
+    grouped = "{:,}".format(n).replace(",", " ")
+    if 11 <= n % 100 <= 14:
+        word = "оценок"
+    elif n % 10 == 1:
+        word = "оценка"
+    elif 2 <= n % 10 <= 4:
+        word = "оценки"
+    else:
+        word = "оценок"
+    return "%s %s" % (grouped, word)
+
+
+def _votes(value):
+    """Vote count from a rating string: '7.20 (25 000)' or
+    '7.20, 25 000 голосов' -> formatted votes string, or None."""
+    if not value:
+        return None
+    m = re.search(r"\(\s*([\d][\d\s]*?)\s*\)", value)
+    if not m:
+        m = re.search(r",\s*([\d][\d\s]*?)\s*(?:голос\w*|оцен\w*)\b", value)
+    if not m:
+        return None
+    digits = re.sub(r"\D", "", m.group(1))
+    return _format_votes(int(digits)) if digits else None
+
+
 def parse_serialinfo(html):
     """Parse the /serialinfo/<id>/ tooltip HTML into a meta dict."""
     text = _to_text(html)
@@ -85,13 +115,41 @@ def parse_serialinfo(html):
     if m:
         meta["year"] = int(m.group(0))
 
-    imdb = _rating(_field(text, "IMDB"))
+    imdb_raw = _field(text, "IMDB")
+    imdb = _rating(imdb_raw)
     if imdb is not None:
         meta["imdb"] = imdb
+    imdb_votes = _votes(imdb_raw)
+    if imdb_votes:
+        meta["imdb_votes"] = imdb_votes
 
-    kinopoisk = _rating(_field(text, "КиноПоиск"))
+    kinopoisk_raw = _field(text, "КиноПоиск")
+    kinopoisk = _rating(kinopoisk_raw)
     if kinopoisk is not None:
         meta["kinopoisk"] = kinopoisk
+    kinopoisk_votes = _votes(kinopoisk_raw)
+    if kinopoisk_votes:
+        meta["kinopoisk_votes"] = kinopoisk_votes
+
+    actors = _field(text, "В ролях")
+    if actors:
+        items = [_clean(a) for a in actors.split(",")]
+        items = [a for a in items if a]
+        if items:
+            meta["actors"] = items
+
+    director = _field(text, "Режиссер") or _field(text, "Режиссёр")
+    if director:
+        meta["director"] = director
+
+    age_limit = _field(text, "Ограничение")
+    if age_limit:
+        meta["age_limit"] = age_limit
+
+    seasons = _field(text, "Сезонов")
+    m = seasons and re.search(r"\d+", seasons)
+    if m:
+        meta["seasons"] = int(m.group(0))
 
     return meta
 

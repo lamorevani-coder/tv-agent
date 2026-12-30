@@ -9,6 +9,7 @@ import asyncio, json, os, tempfile, unittest
 from unittest.mock import patch
 from aiohttp.test_utils import TestClient, TestServer
 import relay
+import seasonvar_service as svc
 
 FAKE = {
     "/api/health": {"ok": True, "session": "guest"},
@@ -197,6 +198,246 @@ class SeasonvarTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.TimeoutError):
             await asyncio.wait_for(ws.receive_json(), 0.3)
         await ws.close()
+
+
+SERIAL_URL = "https://seasonvar.ru/serial-51864-test.html"
+
+INFO_BLOCK = """
+<div class="pgs-sinfo-actor" data-info="actor">
+<a href="/actor/1"><img src="//cdn.example/a1.jpg">Актёр Один</a>
+<a href="/actor/2"><img src="//cdn.example/a2.jpg">Актёр Два</a>
+<a href="/actor/1"><img src="//cdn.example/a1.jpg">Актёр Один</a>
+</div>
+<p>Режиссер: <span>Том Варбертон , Крис Олсен </span></p>
+<p>Ограничение: <span style="color: #ff7600">18+</span></p>
+<div class="pgs-sinfo_list rating">IMDB: <span>7.20</span> <i class="svico-chat-empty" title="Количество голосов">25000</i></div>
+<div class="pgs-sinfo_list rating">КиноПоиск: <span>5.81</span> <i class="svico-chat-empty" title="Количество голосов">771</i></div>
+"""
+
+SERIAL_PAGE = """<html><body>
+<h1>Сериал Тестовый (2026)/Тестовый онлайн</h1>
+<div data-id-season="51864" data-id-serial="123"></div>
+<span data-translate="0">Озвучка А</span>
+<span data-translate="1">Озвучка Б</span>
+<script>var pl = {'0': "/playls2/mark/trans/0/plist.txt", '1': "/playls2/mark/trans/1/plist.txt"};</script>
+""" + INFO_BLOCK + "</body></html>"
+
+SERIAL_PAGE_NO_INFO = SERIAL_PAGE.replace(INFO_BLOCK, "")
+
+PLAYLIST = json.dumps([
+    {"id": 101, "title": "1 серия",
+     "file": "https://cdn.example/ep101.mp4", "subtitle": ""},
+    {"id": 102, "title": "2 серия",
+     "file": "https://cdn.example/ep102.mp4", "subtitle": ""},
+])
+
+
+def make_fake_fetch(page=SERIAL_PAGE):
+    calls = {"page": 0, "playlist": 0}
+
+    def fake_fetch(url, referer=None):
+        if "playls2" in url:
+            calls["playlist"] += 1
+            return PLAYLIST
+        calls["page"] += 1
+        return page
+
+    return fake_fetch, calls
+
+
+class CacheKeyTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        p = patch.object(svc, "CACHE_DIR", self.dir)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_cyrillic_keys_do_not_collide(self):
+        calls = []
+
+        def producer_for(value):
+            def produce():
+                calls.append(value)
+                return {"v": value}
+            return produce
+
+        self.assertEqual(svc.cached("дюна", 600, producer_for("duna")),
+                         {"v": "duna"})
+        self.assertEqual(svc.cached("окно", 600, producer_for("okno")),
+                         {"v": "okno"})
+        self.assertEqual(calls, ["duna", "okno"])
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+        # Same key again: cache hit, producer not called again.
+        self.assertEqual(svc.cached("дюна", 600, producer_for("duna2")),
+                         {"v": "duna"})
+        self.assertEqual(calls, ["duna", "okno"])
+
+    def test_catalog_country_keys_do_not_collide(self):
+        key_cuba = "catalog_all_Куба_-_-_added.json"
+        key_peru = "catalog_all_Перу_-_-_added.json"
+        self.assertEqual(svc.cached(key_cuba, 600, lambda: [{"c": "Куба"}]),
+                         [{"c": "Куба"}])
+        self.assertEqual(svc.cached(key_peru, 600, lambda: [{"c": "Перу"}]),
+                         [{"c": "Перу"}])
+        self.assertEqual(len(os.listdir(self.dir)), 2)
+
+    def test_corrupt_cache_file_is_a_miss_not_an_error(self):
+        self.assertEqual(svc.cached("broken.json", 600, lambda: {"v": 1}),
+                         {"v": 1})
+        files = os.listdir(self.dir)
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(self.dir, files[0]), "w",
+                  encoding="utf-8") as f:
+            f.write("{not json")
+        calls = []
+
+        def produce():
+            calls.append(1)
+            return {"v": 2}
+
+        self.assertEqual(svc.cached("broken.json", 600, produce), {"v": 2})
+        self.assertEqual(calls, [1])
+
+
+class FetchSerialTests(unittest.TestCase):
+    def test_info_block_parsed(self):
+        fake_fetch, _ = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL)
+        self.assertEqual(card["actors"], ["Актёр Один", "Актёр Два"])
+        self.assertEqual(card["director"], "Том Варбертон, Крис Олсен")
+        self.assertEqual(card["age_limit"], "18+")
+        self.assertEqual(card["imdb"], 7.2)
+        self.assertEqual(card["kinopoisk"], 5.81)
+        self.assertEqual(card["imdb_votes"], "25 000 оценок")
+        self.assertEqual(card["kinopoisk_votes"], "771 оценка")
+
+    def test_no_info_block_no_fields(self):
+        fake_fetch, _ = make_fake_fetch(SERIAL_PAGE_NO_INFO)
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL)
+        for field in ("actors", "director", "age_limit", "imdb",
+                      "kinopoisk", "imdb_votes", "kinopoisk_votes"):
+            self.assertNotIn(field, card)
+
+    def test_only_translation_downloads_one_playlist(self):
+        fake_fetch, calls = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            card = svc._fetch_serial(SERIAL_URL, only_translation="1")
+        self.assertEqual(calls["playlist"], 1)
+        by_key = {tr["key"]: tr for tr in card["translations"]}
+        self.assertEqual(by_key["0"]["episodes"], [])
+        self.assertEqual(by_key["0"]["label"], "Озвучка А")
+        self.assertEqual(len(by_key["1"]["episodes"]), 2)
+
+    def test_all_translations_by_default(self):
+        fake_fetch, calls = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            svc._fetch_serial(SERIAL_URL)
+        self.assertEqual(calls["playlist"], 2)
+
+    def test_serial_by_url_normalizes_cache_key(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake_fetch, calls = make_fake_fetch()
+        with patch.object(svc, "CACHE_DIR", tmp.name), \
+                patch.object(svc, "fetch", fake_fetch):
+            svc.get_serial_by_url(SERIAL_URL + "/")
+            svc.get_serial_by_url(SERIAL_URL + "?ref=x#frag")
+        self.assertEqual(calls["page"], 1)
+
+
+class GetPlayTests(unittest.TestCase):
+    def play(self, **kw):
+        fake_fetch, calls = make_fake_fetch()
+        with patch.object(svc, "fetch", fake_fetch):
+            result = svc.get_play(SERIAL_URL, **kw)
+        return result, calls
+
+    def test_single_translation_one_playlist_fetch(self):
+        result, calls = self.play(translation="1", episode=1)
+        self.assertEqual(calls["playlist"], 1)
+        self.assertEqual(result["file"], "https://cdn.example/ep101.mp4")
+        self.assertEqual(result["translation"], "1")
+        self.assertEqual(result["url"], SERIAL_URL)
+        self.assertEqual(result["episode_index"], 1)
+        self.assertEqual(result["episodes_total"], 2)
+
+    def test_unknown_translation(self):
+        with self.assertRaises(ValueError) as cm:
+            self.play(translation="99")
+        self.assertEqual(str(cm.exception), "unknown_translation")
+
+    def test_unknown_episode_and_zero(self):
+        for bad in (999, 0, "abc"):
+            with self.assertRaises(ValueError) as cm:
+                self.play(episode=bad)
+            self.assertEqual(str(cm.exception), "unknown_episode")
+
+    def test_match_by_id_and_by_1based_index(self):
+        result, _ = self.play(episode=102)
+        self.assertEqual(result["file"], "https://cdn.example/ep102.mp4")
+        self.assertEqual(result["episode_index"], 2)
+        result, _ = self.play(episode=2)
+        self.assertEqual(result["file"], "https://cdn.example/ep102.mp4")
+        result, _ = self.play(episode="101")
+        self.assertEqual(result["file"], "https://cdn.example/ep101.mp4")
+
+    def test_defaults_first_translation_first_episode(self):
+        result, calls = self.play()
+        self.assertEqual(calls["playlist"], 2)
+        self.assertEqual(result["translation"], "0")
+        self.assertEqual(result["episode_index"], 1)
+
+
+TOP_PAGE = """<html><body>
+<div class="pgs-search-wrap">
+<a href="/serial-999001-alpha.html" class="pst"><img src="//cdn.example/p1.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999001-alpha.html">Альфа</a>
+<a href="/serial-999001-alpha.html">Alpha</a> Сезонов: 3</div>
+</div>
+<div class="pgs-search-wrap">
+<a href="/serial-999002-beta.html" class="pst"><img src="//cdn.example/p2.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999002-beta.html">Бета</a>
+<a href="/serial-999002-beta.html">Beta</a> (2 сезона)</div>
+</div>
+</body></html>"""
+
+
+class _NoMeta:
+    def get(self, page_id):
+        return None
+
+
+class GetTopTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for target, value in (("CACHE_DIR", tmp.name),
+                              ("_meta_cache", _NoMeta())):
+            p = patch.object(svc, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_top_items_in_site_order(self):
+        with patch.object(svc, "fetch", lambda url, referer=None: TOP_PAGE):
+            items = svc.get_top("day")
+        self.assertEqual([i["page_id"] for i in items], [999001, 999002])
+        self.assertEqual(items[0]["title"], "Альфа")
+        self.assertEqual(items[0]["title_en"], "Alpha")
+        self.assertEqual(items[0]["seasons"], 3)
+        self.assertEqual(items[0]["poster"], "https://cdn.example/p1.jpg")
+        self.assertEqual(items[0]["url"],
+                         "https://seasonvar.ru/serial-999001-alpha.html")
+        self.assertEqual(items[1]["title"], "Бета")
+        self.assertEqual(items[1]["seasons"], 2)
+
+    def test_bad_period(self):
+        with self.assertRaises(ValueError) as cm:
+            svc.get_top("year")
+        self.assertEqual(str(cm.exception), "bad_period")
 
 
 if __name__ == "__main__":
