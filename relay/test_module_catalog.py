@@ -61,14 +61,33 @@ class SignedCatalogTests(unittest.TestCase):
     fields for verifying agents."""
 
     def test_signed_offer_shape_and_selection(self):
+        envelope = json.loads(module_catalog.SIGNED.read_text(encoding="utf-8"))
         packet = module_catalog.offer(facts("ru.ivi.client"))
         self.assertEqual(packet["v"], 1)
         self.assertEqual(hashlib.sha256(packet["body"].encode()).hexdigest(), packet["sha256"])
-        self.assertEqual(packet["catalog_version"], 1)
+        # Protocol v1 stays fixed. The signed catalog advances independently.
+        self.assertGreaterEqual(envelope["catalog_version"], 2)  # SeasonVar
+        self.assertEqual(packet["catalog_version"], envelope["catalog_version"])
+        self.assertEqual(packet["key_id"], envelope["key_id"])
         self.assertTrue(packet["key_id"].startswith("ed25519-"))
         entries = json.loads(packet["body"])
         self.assertEqual([e["id"] for e in entries], ["home", "media", "shelf.cinema"])
-        self.assertEqual(len(packet["sigs"]), len(entries))
+        signed = {e["def"]["id"]: e for e in envelope["entries"]}
+        self.assertEqual(packet["sigs"], [signed[e["id"]]["sig"] for e in entries])
+
+    def test_seasonvar_requires_its_engine_in_both_catalogs(self):
+        for supported in (False, True):
+            with self.subTest(supported=supported), tempfile.TemporaryDirectory() as tmp:
+                report = facts("ru.ivi.client")
+                expected = ["home", "media", "shelf.cinema"]
+                if supported:
+                    report["module_engines"].append("seasonvar")
+                    expected.append("seasonvar")
+                signed = module_catalog.offer(report)
+                with patch.object(module_catalog, "SIGNED", Path(tmp) / "absent.json"):
+                    legacy = module_catalog.offer(report)
+                self.assertCountEqual(ids(signed), expected)
+                self.assertEqual(signed["body"], legacy["body"])
 
     def test_signed_have_hash_suppresses_offer(self):
         packet = module_catalog.offer(facts())
@@ -131,6 +150,19 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("module_catalog", await self.ws.receive_json())
         self.assertEqual((await self.hello(facts(), "wrong"))["type"], "error")
 
+    async def test_unsupported_engine_change_does_not_trigger_refresh(self):
+        packet = (await self.hello(facts("tv.okko.androidtv")))["module_catalog"]
+        self.assertNotIn("seasonvar", ids(packet))
+        definitions = json.loads(module_catalog.CATALOG.read_text(encoding="utf-8"))
+        seasonvar = next(d for d in definitions if d["id"] == "seasonvar")
+        seasonvar["revision"] += 1
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "modules.json"
+            path.write_text(json.dumps(definitions), encoding="utf-8")
+            with patch.object(module_catalog, "CATALOG", path):
+                await self.ws.send_json(dict(type="ping", module_hash=packet["sha256"]))
+                self.assertEqual(await self.ws.receive_json(), {"type": "pong"})
+
     async def test_offers_refresh_without_reconnecting_or_updating_apk(self):
         msg = await self.hello(facts("tv.okko.androidtv"))
         packet = msg["module_catalog"]
@@ -147,11 +179,16 @@ class WebSocketTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "modules.json"
             definitions = json.loads(module_catalog.CATALOG.read_text(encoding="utf-8"))
-            definitions.append(dict(definitions[2], id="shelf.new", name="Новый ряд"))
+            cinema = next(d for d in definitions if d["id"] == "shelf.cinema")
+            definitions.append(dict(cinema, id="shelf.new", name="Новый ряд"))
             path.write_text(json.dumps(definitions))
             with patch.object(module_catalog, "CATALOG", path):
                 await self.ws.send_json(ping)
                 update = await self.ws.receive_json()
                 self.assertEqual(update["type"], "pong")
-                self.assertIn("shelf.new", ids(update["module_catalog"]))
+                refreshed = update["module_catalog"]
+                self.assertEqual(ids(refreshed), ids(packet) + ["shelf.new"])
+                self.assertNotEqual(refreshed["sha256"], packet["sha256"])
                 self.assertNotIn("payload", update)
+                await self.ws.send_json(dict(ping, module_hash=refreshed["sha256"]))
+                self.assertEqual(await self.ws.receive_json(), {"type": "pong"})

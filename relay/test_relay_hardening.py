@@ -13,6 +13,9 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(env.stop)
         paths = patch.multiple(
             relay,
+            # Relay also reads memory_required.json from BASE. Only tv-mem
+            # should be guarded here, independent of the installed TV list.
+            BASE=tmp.name,
             REGISTRY=tmp.name + "/devices.json",
             GUESTS_FILE=tmp.name + "/guests.json",
             PAIRINGS_FILE=tmp.name + "/pairings.json",
@@ -82,10 +85,14 @@ class HardeningTests(unittest.IsolatedAsyncioTestCase):
     async def test_shot_magic_check(self):
         r = await self.client.post("/agent/shot", data=b"not-a-jpeg", headers={"X-Device-Token": "tok-1"})
         self.assertEqual(r.status, 400)
-        r2 = await self.client.post("/agent/shot", data=b"\xff\xd8\xff\xe0test", headers={"X-Device-Token": "tok-1"})
+        self.assertEqual((await r.json())["error"], "invalid_jpeg")
+        shot = b"\xff\xd8\xff\xe0test"
+        r2 = await self.client.post("/agent/shot", data=shot, headers={"X-Device-Token": "tok-1"})
         self.assertEqual(r2.status, 200)
         g = await self.client.get("/api/shot/tv-1", headers={"X-Api-Key": "master-key"})
         self.assertEqual(g.status, 200)
+        self.assertEqual(g.content_type, "image/jpeg")
+        self.assertEqual(await g.read(), shot)
         self.assertEqual(g.headers.get("X-Content-Type-Options"), "nosniff")
 
     async def test_publish_update_validates_apk(self):

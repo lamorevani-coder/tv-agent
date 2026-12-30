@@ -7,10 +7,14 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, RELAY_API_KEY='owner-key', TV_MEMORY_REQUIRED='A,B')
+        # Exercise both sources without inheriting the deployment's device list.
+        with open(tmp.name + '/memory_required.json', 'w', encoding='utf-8') as config:
+            json.dump(['B'], config)
+        env = patch.dict(os.environ, RELAY_API_KEY='owner-key', TV_MEMORY_REQUIRED='A')
         env.start()
         self.addCleanup(env.stop)
-        paths = patch.multiple(relay, REGISTRY=tmp.name+'/devices.json',
+        paths = patch.multiple(relay, BASE=tmp.name, REGISTRY=tmp.name+'/devices.json',
+            COMMANDS_LOG=tmp.name+'/commands.jsonl',
             GUESTS_FILE=tmp.name+'/guests.json', SHOTS_DIR=tmp.name,
             current_payload=lambda:None)
         paths.start()
@@ -63,6 +67,21 @@ class MemoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status,428)
         await self.connect('A')
         self.assertFalse((await self.cmd('ui.tree',t))['ok'])
+
+    async def test_shot_requires_session_for_file_guarded_device(self):
+        shot = b'\xff\xd8\xff\xe0test'
+        upload = await self.client.post('/agent/shot', data=shot, headers={'X-Device-Token': 'B'})
+        self.assertEqual(upload.status, 200)
+        headers = {'X-Api-Key': 'owner-key'}
+        denied = await self.client.get('/api/shot/B', headers=headers)
+        self.assertEqual(denied.status, 428)
+        self.assertEqual((await denied.json())['error'], 'knowledge_read_required')
+        headers['X-TV-Session'] = (await self.cmd('knowledge.read', dev='B'))['session']
+        allowed = await self.client.get('/api/shot/B', headers=headers)
+        self.assertEqual(allowed.status, 200)
+        self.assertEqual(await allowed.read(), shot)
+        await self.connect('B')
+        self.assertEqual((await self.client.get('/api/shot/B', headers=headers)).status, 428)
 
     async def test_handoff(self):
         t=(await self.cmd('knowledge.read'))['session']

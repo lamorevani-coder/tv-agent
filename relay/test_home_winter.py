@@ -1,5 +1,4 @@
 import hashlib
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -32,9 +31,21 @@ class HomeWinterTests(unittest.IsolatedAsyncioTestCase):
         for file in ("snow_00.webp", "snow_21.webp", "devices.json", "relay.py", "update.json"):
             self.assertEqual((await self.get(file)).status, 404)
 
+    async def test_missing_allowed_files_require_auth_and_return_404(self):
+        with tempfile.TemporaryDirectory() as empty, patch.object(relay, "BASE", empty):
+            for name in ("index.json", "snow_01.webp"):
+                self.assertEqual((await self.get(name, "wrong")).status, 401)
+                self.assertEqual((await self.get(name)).status, 404)
+
     async def test_all_twenty_unique_images_match_in_order(self):
+        # A partial export can contain index.json but omit binary scenes.
+        album = Path(relay.BASE) / "home_winter"
+        files = ["index.json"] + [f"snow_{n:02d}.webp" for n in range(1, 21)]
+        missing = [name for name in files if not (album / name).is_file()]
+        self.assertFalse(missing, f"Incomplete relay/home_winter (see agent/BUILD.md): {missing}")
         res = await self.get("index.json")
         self.assertEqual(res.status, 200)
+        self.assertLessEqual(len(await res.read()), 8 * 1024)
         manifest = await res.json()
         self.assertEqual(manifest["version"], 1)
         self.assertEqual(len(manifest["items"]), 20)
@@ -42,13 +53,13 @@ class HomeWinterTests(unittest.IsolatedAsyncioTestCase):
         total = 0
         for n, item in enumerate(manifest["items"], 1):
             self.assertTrue(item["name"].strip())
-            res = await self.get(f"snow_{n:02d}.webp")
-            self.assertEqual(res.status, 200)
+            res = await self.get(files[n])
+            self.assertEqual(res.status, 200, files[n])
             self.assertEqual(res.content_type, "image/webp")
             body = await res.read()
             self.assertEqual(body[8:12], b"WEBP")
             self.assertLessEqual(len(body), 768 * 1024)
-            self.assertEqual(hashlib.sha256(body).hexdigest(), item["sha256"])
+            self.assertEqual(hashlib.sha256(body).hexdigest(), item["sha256"], files[n])
             hashes.add(item["sha256"])
             total += len(body)
         self.assertEqual(len(hashes), 20)

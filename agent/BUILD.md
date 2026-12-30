@@ -1,5 +1,27 @@
 # TV Agent APK — сборка
 
+## Проверка relay для 0.4.2
+
+Нужны Python 3 и `aiohttp`. Для проверки рабочей копии из корня проекта
+выполните `(cd relay && python3 -B -m unittest -v)`. Переносите каталог
+`relay/` целиком. В `home_winter/` должны быть `index.json` и все 20 файлов
+от `snow_01.webp` до `snow_20.webp` из той же ревизии. Копии только
+с исходниками и JSON недостаточно. Отсутствие сцены даёт HTTP 404.
+
+Чтобы проверить зафиксированную ревизию в отдельном каталоге, включая
+бинарные файлы и без локальных данных работающего relay, выполните
+из корня репозитория в Bash
+
+```bash
+(
+  set -euo pipefail
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  git archive HEAD relay/ | tar -xf - -C "$work"
+  (cd "$work/relay" && python3 -B -m unittest -v)
+)
+```
+
 ## 0.4.2 · SeasonVar: фильтры каталога
 
 Код версии 42. В модуле SeasonVar — раздел «Каталог сериалов» с
