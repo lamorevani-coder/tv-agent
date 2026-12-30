@@ -180,6 +180,62 @@ public final class LocalStore {
                 .apply();
     }
 
+    /** Fold a player-reported position into the progress record
+     *  (0.4.5). Applies only when the record's translation and episode
+     *  match the played one — a late record for another episode must
+     *  not move this serial's resume point. A finished play stores
+     *  position 0 with position_finished=true, so the next start of
+     *  the same episode begins at 0 and «Продолжить» can step to the
+     *  next episode. */
+    public static synchronized void updatePosition(Context ctx, String url,
+                                                   String translation, int episode,
+                                                   long positionMs, long durationMs,
+                                                   boolean finished) {
+        if (url == null || url.isEmpty()) return;
+        String tr = translation == null ? "0" : translation;
+        JSONArray all = getAllProgress(ctx);
+        JSONArray next = new JSONArray();
+        boolean applied = false;
+        try {
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject it = all.optJSONObject(i);
+                if (it == null) continue;
+                if (!applied && url.equals(it.optString("url"))
+                        && tr.equals(it.optString("translation", ""))
+                        && episode == it.optInt("episode", 0)) {
+                    it.put("position_ms", finished ? 0 : Math.max(0, positionMs));
+                    if (durationMs > 0) it.put("duration_ms", durationMs);
+                    it.put("position_finished", finished);
+                    it.put("updated_at", System.currentTimeMillis());
+                    applied = true;
+                }
+                next.put(it);
+            }
+        } catch (Exception ignored) { }
+        if (applied)
+            store(ctx).edit().putString(KEY_PROGRESS, next.toString()).apply();
+    }
+
+    /** Saved in-episode resume position for exactly this
+     *  serial+translation+episode, or 0 when there is none, the record
+     *  is for another episode/translation, or the play was finished. */
+    public static synchronized long getResumePositionMs(Context ctx, String url,
+                                                        String translation, int episode) {
+        JSONObject p = getProgress(ctx, url);
+        if (p == null) return 0;
+        String tr = translation == null ? "0" : translation;
+        if (!tr.equals(p.optString("translation", ""))) return 0;
+        if (episode != p.optInt("episode", 0)) return 0;
+        if (p.optBoolean("position_finished", false)) return 0;
+        return Math.max(0, p.optLong("position_ms", 0));
+    }
+
+    /** True when the progress record's episode was watched to the end. */
+    public static synchronized boolean isProgressFinished(Context ctx, String url) {
+        JSONObject p = getProgress(ctx, url);
+        return p != null && p.optBoolean("position_finished", false);
+    }
+
     public static synchronized void removeProgress(Context ctx, String url) {
         if (url == null || url.isEmpty()) return;
         JSONArray next = new JSONArray();

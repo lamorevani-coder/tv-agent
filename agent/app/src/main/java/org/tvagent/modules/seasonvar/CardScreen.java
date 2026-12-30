@@ -15,6 +15,7 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.tvagent.PlayerActivity;
+import org.tvagent.PlayerProgressStore;
 import org.tvagent.modules.media.MediaModule;
 
 import java.net.URLEncoder;
@@ -250,8 +251,30 @@ public class CardScreen extends LinearLayout {
         }
     }
 
+    /** Fold the position the player recorded (0.4.5) into LocalStore.
+     *  The player writes under a key composed from this serial's
+     *  progress record (translation+episode); folding on every card
+     *  load keeps «Продолжить» honest after any return path — from the
+     *  player back here, or via a Home «Продолжить» tile. */
+    private void foldPlayerProgress() {
+        JSONObject progress = LocalStore.getProgress(getContext(), url);
+        if (progress == null) return;
+        String key = PlayerProgressStore.seasonvarKey(url,
+                progress.optString("translation", "0"),
+                progress.optInt("episode", 0));
+        JSONObject rec = PlayerProgressStore.get(getContext(), key);
+        if (rec == null) return;
+        LocalStore.updatePosition(getContext(), url,
+                progress.optString("translation", "0"),
+                progress.optInt("episode", 0),
+                rec.optLong("position_ms", 0), rec.optLong("duration_ms", 0),
+                rec.optBoolean("finished", false));
+        PlayerProgressStore.clear(getContext(), key);
+    }
+
     // ------------------------------------------------------------------- data
     private void load() {
+        foldPlayerProgress();
         if (url.isEmpty()) {
             showError("Нет ссылки на сериал");
             return;
@@ -631,6 +654,11 @@ public class CardScreen extends LinearLayout {
         if (progress != null
                 && tr.optString("key", "0").equals(progress.optString("translation", ""))) {
             int ep = progress.optInt("episode", 0);
+            // Watched to the end (0.4.5): continue at the NEXT episode.
+            if (progress.optBoolean("position_finished", false)) {
+                if (ep >= 1 && ep < episodes.length()) return ep; // 0-based next
+                return -1; // season finished: start over at episode 1
+            }
             if (ep >= 1 && ep <= episodes.length()) return ep - 1;
         }
         return -1; // no progress for this translation: start at episode 1
@@ -640,9 +668,16 @@ public class CardScreen extends LinearLayout {
         JSONObject tr = selectedTranslation();
         if (tr == null) return;
         int cont = continueEpisode(tr);
-        watchButton.setText(cont >= 0
+        String label = cont >= 0
                 ? "▶ Продолжить: " + (cont + 1) + " серия"
-                : "▶ Смотреть");
+                : "▶ Смотреть";
+        // In-episode resume point (0.4.5): «… · с 12:34».
+        if (cont >= 0) {
+            long pos = LocalStore.getResumePositionMs(getContext(), url,
+                    tr.optString("key", "0"), cont + 1);
+            if (pos > 0) label += " · с " + PlayerActivity.formatTime(pos);
+        }
+        watchButton.setText(label);
         if (episodesGrid.getVisibility() == VISIBLE)
             watchButton.setVisibility(VISIBLE);
     }
@@ -706,12 +741,24 @@ public class CardScreen extends LinearLayout {
                     host.toast("Ссылка на серию не разрешилась");
                     return;
                 }
+                // Resume (0.4.5): read the saved in-episode position
+                // BEFORE saveProgress rewrites the record; the restart
+                // begins 5 s before the stop point, and the player
+                // records the new position under progress_key.
+                long saved = LocalStore.getResumePositionMs(getContext(), url,
+                        translationKey, index + 1);
+                long startPos = saved > 0 ? Math.max(0, saved - 5000) : 0;
                 LocalStore.saveProgress(getContext(), url, serialTitle, pageId, posterUrl,
                         translationKey, index + 1, episodeTitle, episodesTotal, -1);
                 LocalStore.setPreferredTranslation(getContext(), url, translationKey);
                 buildEpisodes(); // the started episode earns its ✓
                 getContext().startActivity(new Intent(getContext(), PlayerActivity.class)
-                        .putExtra("url", resolved).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        .putExtra("url", resolved)
+                        .putExtra("title", serialTitle + " — " + episodeTitle)
+                        .putExtra("start_position_ms", startPos)
+                        .putExtra("progress_key", PlayerProgressStore.seasonvarKey(
+                                url, translationKey, index + 1))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
             });
         });
     }

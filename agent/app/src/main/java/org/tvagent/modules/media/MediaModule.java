@@ -52,8 +52,18 @@ public final class MediaModule implements TvModule {
                 if (!enabled()) throw new Exception("module_error: media_disabled");
                 String url = args.optString("url", "");
                 if (url.isEmpty()) throw new Exception("missing_url");
-                app.startActivity(new Intent(app, PlayerActivity.class)
-                        .putExtra("url", url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                Intent play = new Intent(app, PlayerActivity.class)
+                        .putExtra("url", url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                // Optional player extras (0.4.5): OSD title, resume
+                // start position and progress key, when the caller
+                // supplies them; absent extras keep the old behaviour.
+                String pTitle = args.optString("title", "");
+                if (!pTitle.isEmpty()) play.putExtra("title", pTitle);
+                long pStart = args.optLong("start_position_ms", 0);
+                if (pStart > 0) play.putExtra("start_position_ms", pStart);
+                String pKey = args.optString("progress_key", "");
+                if (!pKey.isEmpty()) play.putExtra("progress_key", pKey);
+                app.startActivity(play);
                 return new JSONObject().put("playing", true);
             case "media.stop":
                 if (!enabled()) throw new Exception("module_error: media_disabled");

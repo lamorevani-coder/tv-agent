@@ -172,10 +172,21 @@ public final class SeasonvarModule implements TvModule {
                 String file = ep.optString("file", "");
                 if (file.isEmpty()) throw new Exception("module_error: episode_file_unresolved");
                 if (!MediaModule.canPlay(app)) throw new Exception("module_error: media_disabled");
+                String trKey = tr.optString("key", "0");
+                // Resume (0.4.5), same contract as the UI play path:
+                // saved position minus 5 s, player records progress.
+                long saved = LocalStore.getResumePositionMs(app, url, trKey, idx + 1);
+                long startPos = saved > 0 ? Math.max(0, saved - 5000) : 0;
                 saveResume(app, url, serial.optString("title", ""),
-                        ep.optString("title", ""), idx + 1, tr.optString("key", "0"));
+                        ep.optString("title", ""), idx + 1, trKey);
                 app.startActivity(new Intent(app, PlayerActivity.class)
-                        .putExtra("url", file).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        .putExtra("url", file)
+                        .putExtra("title", serial.optString("title", "")
+                                + " — " + ep.optString("title", ""))
+                        .putExtra("start_position_ms", startPos)
+                        .putExtra("progress_key", org.tvagent.PlayerProgressStore
+                                .seasonvarKey(url, trKey, idx + 1))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                 return new JSONObject().put("playing", true)
                         .put("episode", idx + 1)
                         .put("translation", tr.optString("key", "0"));
