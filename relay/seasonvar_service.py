@@ -10,6 +10,8 @@ Android module renders:
 
   GET /api/updates            -> today's updates (RSS, cached)
   GET /api/search?q=<text>    -> [{id, title, url, poster}]
+  GET /api/card?url=..[&page_id=..] -> serial card + serialinfo meta, flat
+  GET /api/cardmeta?ids=1,2,.. -> ready-cache meta map (enqueues the rest)
   GET /api/serial/<page-id>   -> card: meta + translations + episodes
                                  (episode.file = direct mp4 URL the site's
                                   own Playerjs would play, decoded from the
@@ -55,6 +57,12 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from http.cookiejar import CookieJar
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from seasonvar_meta import Enricher, MetaCache, parse_serialinfo
+except ImportError:  # loaded by path, this file's directory not on sys.path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from seasonvar_meta import Enricher, MetaCache, parse_serialinfo
 
 BASE = "https://seasonvar.ru"
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -125,6 +133,55 @@ def fetch(url, referer=None):
         return r.read().decode("utf-8", "replace")
 
 
+# ------------------------------------------------------------- card meta
+def _fetch_serialinfo(page_id):
+    """Tooltip HTML for one serial, through the same opener (UA +
+    session cookies) as every other page fetch."""
+    return fetch(BASE + "/serialinfo/%s/" % page_id)
+
+
+_meta_cache = MetaCache(CACHE_DIR)
+_enricher = Enricher(_meta_cache, _fetch_serialinfo)
+
+
+def _page_id_from_url(url):
+    m = re.search(r"/serial-(\d+)-", url or "")
+    return int(m.group(1)) if m else None
+
+
+def _with_meta(item, source_wins=False):
+    """Copy of item plus ready-cache meta fields (description excluded:
+    it belongs to /api/card only). No network. With source_wins, a
+    non-None field already on the item beats the cached one."""
+    page_id = item.get("page_id")
+    meta = _meta_cache.get(page_id) if page_id is not None else None
+    if not meta:
+        return item
+    out = dict(item)
+    for k, v in meta.items():
+        if k == "description":
+            continue
+        if source_wins and out.get(k) is not None:
+            continue
+        out[k] = v
+    return out
+
+
+def _meta_for_card(page_id):
+    """Meta for /api/card: ready cache, else ONE synchronous serialinfo
+    fetch (result cached, negatives included). Any failure yields {}
+    -- the card still answers with what the season page gave."""
+    meta = _meta_cache.get(page_id)
+    if meta is not None:
+        return meta
+    try:
+        meta = parse_serialinfo(_fetch_serialinfo(page_id))
+        _meta_cache.put(page_id, meta)
+        return meta
+    except Exception:
+        return {}
+
+
 def cached(key, ttl, producer):
     path = os.path.join(CACHE_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", key))
     if os.path.exists(path) and time.time() - os.path.getmtime(path) < ttl:
@@ -151,7 +208,14 @@ def get_updates(limit=20):
             if len(out) >= limit:
                 break
         return out
-    return cached("updates.json", CACHE_TTL, produce)
+    out = []
+    for item in cached("updates.json", CACHE_TTL, produce):
+        item = dict(item)
+        page_id = _page_id_from_url(item.get("url"))
+        if page_id is not None:
+            item["page_id"] = page_id
+        out.append(item)
+    return out
 
 
 # ----------------------------------------------------------------- search
@@ -174,7 +238,8 @@ def get_search(query):
                 "poster": ("https:" + img) if img.startswith("//") else img,
             })
         return out
-    return cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
+    items = cached("search_" + query.lower() + ".json", CACHE_TTL, produce)
+    return [_with_meta(item, source_wins=True) for item in items]
 
 
 # ---------------------------------------------------------------- catalog
@@ -304,7 +369,7 @@ def get_catalog(origin="all", country=None, genre=None, year=None,
         "per_page": CATALOG_PER_PAGE,
         "origin": origin, "country": country, "genre": genre,
         "year": year, "sort": sort,
-        "items": items[lo:lo + CATALOG_PER_PAGE],
+        "items": [_with_meta(item) for item in items[lo:lo + CATALOG_PER_PAGE]],
     }
 
 
@@ -415,6 +480,41 @@ def _fetch_serial(url):
 def get_serial_by_url(url):
     slug = re.sub(r"[^A-Za-z0-9_.-]", "_", url.rsplit("/", 1)[-1])
     return cached("serial_" + slug + ".json", CACHE_TTL, lambda: _fetch_serial(url))
+
+
+# ------------------------------------------------------------------- card
+def get_card(url=None, page_id=None):
+    """Full detail card: the /api/serial card for the season page at
+    `url`, with the serialinfo meta block spread flat on top (each
+    field only when actually obtained). page_id defaults to the id
+    parsed out of the url."""
+    if not url:
+        raise ValueError("url_required")
+    if page_id is None or page_id == "":
+        page_id = _page_id_from_url(url)
+    else:
+        try:
+            page_id = int(page_id)
+        except (TypeError, ValueError):
+            raise ValueError("bad_page_id")
+    card = dict(get_serial_by_url(url))
+    if page_id is not None:
+        card["page_id"] = page_id
+        for k, v in _meta_for_card(page_id).items():
+            if card.get(k) is None:
+                card[k] = v
+    return card
+
+
+def get_cardmeta(ids):
+    """{page_id: meta} from the READY cache only (description stripped);
+    ids without a ready entry go to the background enricher."""
+    ids = list(ids or [])[:CATALOG_PER_PAGE]
+    items = {}
+    for page_id, meta in _enricher.cached_map(ids).items():
+        items[page_id] = {k: v for k, v in meta.items() if k != "description"}
+    _enricher.enqueue([pid for pid in ids if pid not in items])
+    return items
 
 
 _plain_opener = urllib.request.build_opener()
@@ -562,6 +662,22 @@ class Handler(BaseHTTPRequestHandler):
                 if not q:
                     return self._json({"ok": False, "error": "q_required"}, 400)
                 self._json({"ok": True, "items": get_search(q)})
+            elif u.path == "/api/cardmeta":
+                ids = []
+                for part in ((qs.get("ids") or [""])[0]).split(","):
+                    try:
+                        ids.append(int(part))
+                    except ValueError:
+                        pass
+                self._json({"ok": True, "items": get_cardmeta(ids)})
+            elif u.path == "/api/card":
+                url = (qs.get("url") or [""])[0]
+                if not url:
+                    return self._json({"ok": False, "error": "url_required"}, 400)
+                if not url.startswith(BASE + "/serial-"):
+                    return self._json({"ok": False, "error": "bad_url"}, 400)
+                self._json({"ok": True, "card": get_card(
+                    url, (qs.get("page_id") or [None])[0])})
             elif u.path == "/api/serial":
                 url = (qs.get("url") or [""])[0]
                 if not url.startswith(BASE + "/serial-"):
