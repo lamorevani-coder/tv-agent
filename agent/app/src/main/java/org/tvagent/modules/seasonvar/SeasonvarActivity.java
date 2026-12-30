@@ -130,6 +130,23 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         }
     }
 
+    /** Return from the player activity (0.4.6): the player is a
+     *  separate activity on top of this one, so coming back lands
+     *  here, not in the back-stack logic. The card folds the position
+     *  the player recorded (in 0.4.5 nothing re-read it on this path
+     *  and «Продолжить» stayed stale — resume looked dead); home
+     *  re-reads its local shelves so «Продолжить просмотр» is honest
+     *  too. */
+    @Override protected void onResume() {
+        super.onResume();
+        Entry top = stack.peek();
+        if (top == null) return;
+        if (top.screen instanceof CardScreen)
+            ((CardScreen) top.screen).onReturnFromPlayer();
+        else if (top.screen instanceof HomeScreen)
+            ((HomeScreen) top.screen).refresh();
+    }
+
     @Override protected void onDestroy() {
         io.shutdownNow();
         super.onDestroy();
@@ -244,6 +261,10 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
      *  focus position and scroll survive as they were. */
     private void restoreFocus(Entry entry) {
         View screen = entry.screen;
+        if (screen instanceof CardScreen) {
+            // Fold any player record before focus returns (0.4.6).
+            ((CardScreen) screen).onReturnFromPlayer();
+        }
         if (screen instanceof MySeriesScreen) {
             ((MySeriesScreen) screen).refresh();
             return;

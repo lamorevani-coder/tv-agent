@@ -224,6 +224,20 @@ public class CardScreen extends LinearLayout {
         load();
     }
 
+    /** Return from the player (0.4.6): fold the position the player
+     *  recorded and redraw the episode marks and the «Продолжить»
+     *  label WITHOUT a network reload. In 0.4.5 the fold ran only in
+     *  load(), and SeasonvarActivity deliberately returns to the card
+     *  untouched — so after watching, the same card kept offering a
+     *  from-the-start play and resume looked dead (Vol's live report).
+     *  SeasonvarActivity.onResume calls this on every return. */
+    public void onReturnFromPlayer() {
+        foldPlayerProgress();
+        if (card == null) return; // nothing rendered yet: load() folds too
+        buildEpisodes();
+        updateWatchLabel();
+    }
+
     /** Entry focus (§3.4): «Продолжить»/«Смотреть», else the favorite
      *  button, else «Повторить» of the error state. */
     public boolean focusEntry() {
@@ -752,13 +766,41 @@ public class CardScreen extends LinearLayout {
                         translationKey, index + 1, episodeTitle, episodesTotal, -1);
                 LocalStore.setPreferredTranslation(getContext(), url, translationKey);
                 buildEpisodes(); // the started episode earns its ✓
-                getContext().startActivity(new Intent(getContext(), PlayerActivity.class)
+                Intent playIntent = new Intent(getContext(), PlayerActivity.class)
                         .putExtra("url", resolved)
                         .putExtra("title", serialTitle + " — " + episodeTitle)
                         .putExtra("start_position_ms", startPos)
                         .putExtra("progress_key", PlayerProgressStore.seasonvarKey(
                                 url, translationKey, index + 1))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                // Next-episode queue (0.4.6): every following episode
+                // whose file the card already carries, in order. The
+                // player offers/auto-advances through it; next_final
+                // is true only when the queue really reaches the
+                // season's last episode (or this one is the last).
+                java.util.ArrayList<String> nUrls = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nTitles = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nKeys = new java.util.ArrayList<>();
+                if (all != null) {
+                    for (int j = index + 1; j < all.length(); j++) {
+                        JSONObject nep = all.optJSONObject(j);
+                        String nf = nep == null ? "" : nep.optString("file", "");
+                        if (nf.isEmpty()) break; // chain breaks: no honest queue past it
+                        nUrls.add(nf);
+                        nTitles.add(serialTitle + " — " + nep.optString("title", ""));
+                        nKeys.add(PlayerProgressStore.seasonvarKey(
+                                url, translationKey, j + 1));
+                    }
+                }
+                boolean reachesLast = all != null
+                        && index + 1 + nUrls.size() == all.length();
+                if (!nUrls.isEmpty()) {
+                    playIntent.putStringArrayListExtra("next_urls", nUrls);
+                    playIntent.putStringArrayListExtra("next_titles", nTitles);
+                    playIntent.putStringArrayListExtra("next_keys", nKeys);
+                }
+                playIntent.putExtra("next_final", reachesLast);
+                getContext().startActivity(playIntent);
             });
         });
     }

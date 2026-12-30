@@ -179,14 +179,36 @@ public final class SeasonvarModule implements TvModule {
                 long startPos = saved > 0 ? Math.max(0, saved - 5000) : 0;
                 saveResume(app, url, serial.optString("title", ""),
                         ep.optString("title", ""), idx + 1, trKey);
-                app.startActivity(new Intent(app, PlayerActivity.class)
+                Intent playIntent = new Intent(app, PlayerActivity.class)
                         .putExtra("url", file)
                         .putExtra("title", serial.optString("title", "")
                                 + " — " + ep.optString("title", ""))
                         .putExtra("start_position_ms", startPos)
                         .putExtra("progress_key", org.tvagent.PlayerProgressStore
                                 .seasonvarKey(url, trKey, idx + 1))
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                // Next-episode queue (0.4.6), same shape as the UI path.
+                java.util.ArrayList<String> nUrls = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nTitles = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nKeys = new java.util.ArrayList<>();
+                for (int j = idx + 1; j < episodes.length(); j++) {
+                    JSONObject nep = episodes.optJSONObject(j);
+                    String nf = nep == null ? "" : nep.optString("file", "");
+                    if (nf.isEmpty()) break;
+                    nUrls.add(nf);
+                    nTitles.add(serial.optString("title", "") + " — "
+                            + nep.optString("title", ""));
+                    nKeys.add(org.tvagent.PlayerProgressStore
+                            .seasonvarKey(url, trKey, j + 1));
+                }
+                if (!nUrls.isEmpty()) {
+                    playIntent.putStringArrayListExtra("next_urls", nUrls);
+                    playIntent.putStringArrayListExtra("next_titles", nTitles);
+                    playIntent.putStringArrayListExtra("next_keys", nKeys);
+                }
+                playIntent.putExtra("next_final",
+                        idx + 1 + nUrls.size() == episodes.length());
+                app.startActivity(playIntent);
                 return new JSONObject().put("playing", true)
                         .put("episode", idx + 1)
                         .put("translation", tr.optString("key", "0"));

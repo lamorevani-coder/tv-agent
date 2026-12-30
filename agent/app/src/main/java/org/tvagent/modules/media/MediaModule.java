@@ -33,6 +33,19 @@ public final class MediaModule implements TvModule {
         return ctx.getSharedPreferences("module_media", Context.MODE_PRIVATE);
     }
 
+    /** JSONArray arg as a string list; absent/not-an-array → empty. */
+    private static java.util.ArrayList<String> stringList(JSONObject args, String key) {
+        java.util.ArrayList<String> out = new java.util.ArrayList<>();
+        org.json.JSONArray a = args == null ? null : args.optJSONArray(key);
+        if (a != null) {
+            for (int i = 0; i < a.length(); i++) {
+                String s = a.optString(i, "");
+                if (!s.isEmpty()) out.add(s);
+            }
+        }
+        return out;
+    }
+
     public static boolean canPlay(Context ctx) { return store(ctx).getBoolean("enabled", false); }
     @Override public String id() { return "media"; }
     @Override public String version() { return "1.0.0"; }
@@ -63,6 +76,16 @@ public final class MediaModule implements TvModule {
                 if (pStart > 0) play.putExtra("start_position_ms", pStart);
                 String pKey = args.optString("progress_key", "");
                 if (!pKey.isEmpty()) play.putExtra("progress_key", pKey);
+                // Next-episode queue (0.4.6), same optional pattern:
+                // string lists of following episodes plus next_final.
+                java.util.ArrayList<String> nUrls = stringList(args, "next_urls");
+                if (!nUrls.isEmpty()) {
+                    play.putStringArrayListExtra("next_urls", nUrls);
+                    play.putStringArrayListExtra("next_titles", stringList(args, "next_titles"));
+                    play.putStringArrayListExtra("next_keys", stringList(args, "next_keys"));
+                }
+                if (args.has("next_final"))
+                    play.putExtra("next_final", args.optBoolean("next_final", false));
                 app.startActivity(play);
                 return new JSONObject().put("playing", true);
             case "media.stop":

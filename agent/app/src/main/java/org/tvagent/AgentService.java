@@ -621,6 +621,14 @@ public class AgentService extends Service {
     }
 
     private JSONObject mediaKey(JSONObject r, int keycode, String name) throws Exception {
+        // 0.4.6: when our own player is open, drive it directly.
+        // The AudioManager dispatch below goes to the media-session
+        // stack; before the player had a session of its own it
+        // demonstrably never paused playback (live check 2026-12-30:
+        // media.play_pause sent, position kept advancing). The
+        // dispatch remains the fallback for other players/sessions.
+        if (PlayerActivity.handleCommandKey(keycode))
+            return ok(r, new JSONObject().put("media", name).put("via", "player"));
         AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
         long now = android.os.SystemClock.uptimeMillis();
         am.dispatchMediaKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0));

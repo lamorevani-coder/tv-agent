@@ -7,6 +7,9 @@ import android.content.res.ColorStateList;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -62,6 +65,40 @@ import org.tvagent.modules.media.MediaModule;
  *  the owning module folds the record into its own store and passes
  *  the saved position back as start_position_ms on the next play.
  *
+ *  0.4.6 — why 0.4.5's pause/resume failed live, and what changed:
+ *   - Pause "not found": the player registered NO media session, so
+ *     the remote's media keys (routed by the system to the active
+ *     media session, not to the foreground activity) never arrived;
+ *     the relay's media.play_pause (AudioManager.dispatchMediaKeyEvent)
+ *     died the same way — verified live 2026-12-30: position kept
+ *     advancing after the command. The player now owns an active
+ *     MediaSession whose callback drives transport, publishes its
+ *     PlaybackState, and AgentService routes media.* key commands to
+ *     the open player directly. A large centre "❚❚ Пауза" indicator
+ *     makes the paused state unmissable.
+ *   - Resume lost on two of three roads: the relay's seasonvar.play
+ *     sent media.play with ONLY the file url (no progress_key, no
+ *     start position), so the player recorded nothing; and the UI
+ *     road folded the player's record into the module store only in
+ *     CardScreen.load(), which never re-runs when the viewer returns
+ *     from the player to the same card. The player now ALSO resumes
+ *     itself: with a progress_key and no explicit start position it
+ *     reads its own PlayerProgressStore record (saved − 5 s). The
+ *     module additionally folds on every return (SeasonvarActivity
+ *     .onResume).
+ *   - Resume choice: when the effective start point is over 30 s the
+ *     player first shows «Продолжить с M:SS» / «Начать сначала»
+ *     (choice defaults to continue) and starts only on confirmation.
+ *   - Next episode: callers pass a queue of following episodes
+ *     ("next_urls"/"next_titles"/"next_keys" string lists, plus
+ *     "next_final" — true when the last queued episode is the
+ *     serial's final one, or, with an empty queue, when the current
+ *     episode is final). On completion a panel offers the next
+ *     episode with a 10 s auto-advance countdown (any key cancels
+ *     the countdown; OK goes now; Back leaves). Media Next skips
+ *     immediately; with no next episode the player says so honestly
+ *     («Это последняя серия») instead of inventing one.
+ *
  *  Playback outcomes are reported to the relay as WS events through
  *  the static bridge to AgentService (same pattern as
  *  AgentService.updaterInstance): media_started (scheme+host only —
@@ -76,6 +113,9 @@ public class PlayerActivity extends Activity {
     private static final long SEEK_STEP_MS = 10_000;
     private static final long SEEK_MAX_STEP_MS = 60_000;
     private static final long SEEK_MEDIA_KEY_MS = 30_000;
+    /** A saved point above this asks «Продолжить / Сначала» first. */
+    private static final long RESUME_CHOICE_MIN_MS = 30_000;
+    private static final long NEXT_COUNTDOWN_S = 10;
 
     private VideoView video;
     private ProgressBar spinner;
@@ -95,6 +135,43 @@ public class PlayerActivity extends Activity {
     private String progressKey = "";
     private long startPositionMs;
     private boolean progressSavedOnExit;
+
+    // 0.4.6: media session, resume choice, next-episode queue/panels.
+    private MediaSession session;
+    private TextView centerBadge;
+    private LinearLayout choicePanel;
+    private TextView choiceContinue;
+    private TextView choiceRestart;
+    private boolean choosing;
+    private boolean choiceOnContinue = true;
+    private LinearLayout endPanel;
+    private TextView endText;
+    private TextView endHint;
+    private boolean endPanelActive;
+    private long countdownLeftS;
+    private boolean countdownCancelled;
+    private final java.util.ArrayDeque<String> nextUrls = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<String> nextTitles = new java.util.ArrayDeque<>();
+    private final java.util.ArrayDeque<String> nextKeys = new java.util.ArrayDeque<>();
+    /** The last queued episode is the serial's final one; with an
+     *  empty queue, the current episode is final. */
+    private boolean nextFinal;
+    /** The resume-choice panel is offered only for the play() that
+     *  came from an intent, never for in-player next-episode switches. */
+    private boolean initialPlay = true;
+
+    private final Runnable countdownTick = new Runnable() {
+        @Override public void run() {
+            if (!endPanelActive || countdownCancelled || isFinishing()) return;
+            countdownLeftS--;
+            if (countdownLeftS <= 0) {
+                goNext();
+                return;
+            }
+            updateEndPanel();
+            ui.postDelayed(this, 1000);
+        }
+    };
 
     private final Runnable hideOsd = () -> {
         if (video != null && video.isPlaying()) setOsdVisible(false);
@@ -170,7 +247,9 @@ public class PlayerActivity extends Activity {
         sp.gravity = Gravity.CENTER;
         root.addView(spinner, sp);
         buildOsd(root);
+        buildOverlays(root);
         setContentView(root);
+        setupSession();
         audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         getWindow().getDecorView().setSystemUiVisibility(
                 View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -184,16 +263,28 @@ public class PlayerActivity extends Activity {
             prepared = true;
             if (spinner != null) spinner.setVisibility(View.GONE);
             requestFocus();
-            // Resume: jump to the caller's saved position before start.
-            // A position in the last 5% is a finished play: start over.
+            publishState();
+            // Resume: jump to the saved position before start. A
+            // position in the last 5% is a finished play: start over.
             long dur = 0;
             try { dur = video.getDuration(); } catch (Exception ignored) { }
             if (startPositionMs > 0 && dur > 0
-                    && startPositionMs < (long) (dur * PlayerProgressStore.FINISH_FRACTION)) {
+                    && startPositionMs >= (long) (dur * PlayerProgressStore.FINISH_FRACTION))
+                startPositionMs = 0;
+            if (initialPlay && startPositionMs > RESUME_CHOICE_MIN_MS) {
+                // Choice first (0.4.6): park on the resume frame,
+                // paused, and let the viewer decide. Playback starts
+                // only from confirmResumeChoice().
                 try { video.seekTo((int) Math.min(startPositionMs, dur - 1000)); }
                 catch (Exception ignored) { }
+                enterChoiceMode();
+            } else {
+                if (startPositionMs > 0 && dur > 0) {
+                    try { video.seekTo((int) Math.min(startPositionMs, dur - 1000)); }
+                    catch (Exception ignored) { }
+                }
+                video.start();
             }
-            video.start();
             showOsd();
             ui.removeCallbacks(progressTick);
             ui.postDelayed(progressTick, PROGRESS_TICK_MS);
@@ -227,7 +318,17 @@ public class PlayerActivity extends Activity {
                 d.put("reason", "completed");
                 emit("media_stopped", d);
             } catch (Exception ignored) { }
-            finish();
+            publishState();
+            // Next episode (0.4.6): offer it with an auto-advance
+            // countdown instead of dropping the viewer on the card.
+            if (!nextUrls.isEmpty()) {
+                enterEndPanel();
+            } else if (nextFinal) {
+                flashBadge("Это последняя серия");
+                ui.postDelayed(() -> { if (!isFinishing()) finish(); }, 3000);
+            } else {
+                finish();
+            }
         });
 
         play(getIntent());
@@ -256,8 +357,41 @@ public class PlayerActivity extends Activity {
         if (progressKey == null) progressKey = "";
         startPositionMs = intent.getLongExtra("start_position_ms", 0);
         if (startPositionMs < 0) startPositionMs = 0;
+        // Next-episode queue (0.4.6).
+        nextUrls.clear();
+        nextTitles.clear();
+        nextKeys.clear();
+        nextFinal = intent.getBooleanExtra("next_final", false);
+        java.util.ArrayList<String> qUrls = intent.getStringArrayListExtra("next_urls");
+        java.util.ArrayList<String> qTitles = intent.getStringArrayListExtra("next_titles");
+        java.util.ArrayList<String> qKeys = intent.getStringArrayListExtra("next_keys");
+        if (qUrls != null) {
+            for (int i = 0; i < qUrls.size(); i++) {
+                String u = qUrls.get(i);
+                if (u == null || u.isEmpty()) continue;
+                nextUrls.add(u);
+                nextTitles.add(qTitles != null && i < qTitles.size() && qTitles.get(i) != null
+                        ? qTitles.get(i) : "");
+                nextKeys.add(qKeys != null && i < qKeys.size() && qKeys.get(i) != null
+                        ? qKeys.get(i) : "");
+            }
+        }
+        // Self-resume (0.4.6): a caller that passes only a
+        // progress_key (the relay's seasonvar.play did exactly that)
+        // gets the stored point from the player's own record —
+        // saved minus the same 5 s rewind the UI road applies.
+        if (startPositionMs == 0 && !progressKey.isEmpty()) {
+            JSONObject rec = PlayerProgressStore.get(this, progressKey);
+            if (rec != null && !rec.optBoolean("finished", false)) {
+                long saved = rec.optLong("position_ms", 0);
+                if (saved > 0) startPositionMs = Math.max(0, saved - 5000);
+            }
+        }
+        initialPlay = true;
         prepared = false;
         progressSavedOnExit = false;
+        choosing = false;
+        endPanelActive = false;
         if (spinner != null) spinner.setVisibility(View.VISIBLE);
         setOsdVisible(false);
         requestFocus();
@@ -314,6 +448,347 @@ public class PlayerActivity extends Activity {
         osd.setVisibility(View.GONE);
     }
 
+    // --------------------------------------- 0.4.6 overlays/session
+    /** Centre badge (big pause glyph / short notices), the resume
+     *  choice panel and the next-episode panel. All three are plain
+     *  views over the video; the activity's key handling drives them,
+     *  nothing here is focusable. */
+    private void buildOverlays(FrameLayout root) {
+        centerBadge = new TextView(this);
+        centerBadge.setTextColor(0xFFFFFFFF);
+        centerBadge.setTextSize(54);
+        centerBadge.setGravity(Gravity.CENTER);
+        centerBadge.setBackgroundColor(0x66000000);
+        centerBadge.setPadding(dp(36), dp(18), dp(36), dp(18));
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        blp.gravity = Gravity.CENTER;
+        root.addView(centerBadge, blp);
+        centerBadge.setVisibility(View.GONE);
+
+        choicePanel = panelBox();
+        TextView choiceTitle = panelText("Продолжить просмотр?", 24, 0xFFFFFFFF);
+        choicePanel.addView(choiceTitle);
+        LinearLayout choiceRow = new LinearLayout(this);
+        choiceRow.setOrientation(LinearLayout.HORIZONTAL);
+        choiceRow.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        crLp.topMargin = dp(16);
+        choiceContinue = panelButton();
+        choiceRestart = panelButton();
+        choiceRow.addView(choiceContinue);
+        LinearLayout.LayoutParams rbLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rbLp.leftMargin = dp(16);
+        choiceRow.addView(choiceRestart, rbLp);
+        choicePanel.addView(choiceRow, crLp);
+        FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        clp.gravity = Gravity.CENTER;
+        root.addView(choicePanel, clp);
+        choicePanel.setVisibility(View.GONE);
+
+        endPanel = panelBox();
+        endText = panelText("", 26, 0xFFFFFFFF);
+        endPanel.addView(endText);
+        endHint = panelText("", 18, 0xFFD6DEEA);
+        LinearLayout.LayoutParams ehLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        ehLp.topMargin = dp(10);
+        endPanel.addView(endHint, ehLp);
+        FrameLayout.LayoutParams elp = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT);
+        elp.gravity = Gravity.CENTER;
+        root.addView(endPanel, elp);
+        endPanel.setVisibility(View.GONE);
+    }
+
+    private LinearLayout panelBox() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(0xE60D1220);
+        box.setPadding(dp(36), dp(24), dp(36), dp(24));
+        return box;
+    }
+
+    private TextView panelText(String text, int sp, int color) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        t.setGravity(Gravity.CENTER);
+        t.setFocusable(false);
+        return t;
+    }
+
+    private TextView panelButton() {
+        TextView b = new TextView(this);
+        b.setTextSize(20);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(22), dp(12), dp(22), dp(12));
+        b.setFocusable(false);
+        return b;
+    }
+
+    private void styleChoiceButtons() {
+        styleChoiceButton(choiceContinue, choiceOnContinue);
+        styleChoiceButton(choiceRestart, !choiceOnContinue);
+    }
+
+    private void styleChoiceButton(TextView b, boolean selected) {
+        b.setBackgroundColor(selected ? 0xFFF5A623 : 0xFF26314A);
+        b.setTextColor(selected ? 0xFF17181D : 0xFFFFFFFF);
+    }
+
+    /** Media session: the system routes the remote's media keys to
+     *  the active session — without one they never reached the player
+     *  (the 0.4.5 live finding). The callback mirrors the on-screen
+     *  transport keys exactly. */
+    private void setupSession() {
+        try {
+            session = new MediaSession(this, "tvagent-player");
+            session.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() { resumePlayback(); }
+                @Override public void onPause() { pausePlayback(); }
+                @Override public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+                    KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN
+                            && ke.getKeyCode() == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                        togglePlayPause();
+                        return true;
+                    }
+                    return super.onMediaButtonEvent(mediaButtonIntent);
+                }
+                @Override public void onStop() {
+                    saveProgress();
+                    progressSavedOnExit = true;
+                    finish();
+                }
+                @Override public void onFastForward() { seekBy(SEEK_MEDIA_KEY_MS); }
+                @Override public void onRewind() { seekBy(-SEEK_MEDIA_KEY_MS); }
+                @Override public void onSeekTo(long pos) {
+                    try { video.seekTo((int) Math.max(0, pos)); } catch (Exception ignored) { }
+                    saveProgress();
+                    showOsd();
+                    publishState();
+                }
+                @Override public void onSkipToNext() { skipToNext(); }
+                @Override public void onSkipToPrevious() { seekBy(-SEEK_MEDIA_KEY_MS); }
+            }, ui);
+            session.setFlags(0);
+            session.setActive(true);
+            publishState();
+        } catch (Exception ignored) {
+            session = null; // transport keys still work via dispatchKeyEvent
+        }
+    }
+
+    private void publishState() {
+        if (session == null) return;
+        try {
+            long pos = 0;
+            boolean playing = false;
+            if (video != null && prepared) {
+                try {
+                    pos = video.getCurrentPosition();
+                    playing = video.isPlaying();
+                } catch (IllegalStateException ignored) { }
+            }
+            int state = !prepared ? PlaybackState.STATE_BUFFERING
+                    : playing ? PlaybackState.STATE_PLAYING
+                    : choosing || endPanelActive ? PlaybackState.STATE_PAUSED
+                    : PlaybackState.STATE_PAUSED;
+            session.setPlaybackState(new PlaybackState.Builder()
+                    .setActions(PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_SEEK_TO
+                            | PlaybackState.ACTION_FAST_FORWARD | PlaybackState.ACTION_REWIND
+                            | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_STOP)
+                    .setState(state, Math.max(0, pos), playing ? 1f : 0f)
+                    .build());
+            session.setMetadata(new MediaMetadata.Builder()
+                    .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                    .build());
+        } catch (Exception ignored) { }
+    }
+
+    private void resumePlayback() {
+        if (choosing) { choiceOnContinue = true; confirmResumeChoice(); return; }
+        if (endPanelActive) { goNext(); return; }
+        try { video.start(); } catch (IllegalStateException ignored) { }
+        showOsd();
+        publishState();
+    }
+
+    private void pausePlayback() {
+        try {
+            if (video.isPlaying()) {
+                video.pause();
+                saveProgress();
+            }
+        } catch (IllegalStateException ignored) { }
+        showOsd();
+        publishState();
+    }
+
+    // ------------------------------------------------ resume choice
+    private void enterChoiceMode() {
+        choosing = true;
+        choiceOnContinue = true;
+        choiceContinue.setText("▶ Продолжить с " + formatTime(startPositionMs));
+        choiceRestart.setText("↺ Начать сначала");
+        styleChoiceButtons();
+        choicePanel.setVisibility(View.VISIBLE);
+        publishState();
+    }
+
+    private void confirmResumeChoice() {
+        if (!choosing) return;
+        choosing = false;
+        choicePanel.setVisibility(View.GONE);
+        if (!choiceOnContinue) {
+            // Restart: wipe the stored point (a zero record, so the
+            // module's fold also clears its resume label) and rewind.
+            if (!progressKey.isEmpty())
+                PlayerProgressStore.save(this, progressKey, 0, 0);
+            startPositionMs = 0;
+            try { video.seekTo(0); } catch (Exception ignored) { }
+        }
+        try { video.start(); } catch (IllegalStateException ignored) { }
+        showOsd();
+        publishState();
+    }
+
+    // ------------------------------------------------- next episode
+    private void enterEndPanel() {
+        endPanelActive = true;
+        countdownCancelled = false;
+        countdownLeftS = NEXT_COUNTDOWN_S;
+        endPanel.setVisibility(View.VISIBLE);
+        updateEndPanel();
+        ui.removeCallbacks(countdownTick);
+        ui.postDelayed(countdownTick, 1000);
+        publishState();
+    }
+
+    private void updateEndPanel() {
+        String nextTitle = nextTitles.peek();
+        endText.setText("Следующая серия" + (nextTitle == null || nextTitle.isEmpty()
+                ? "" : ":\n" + nextTitle));
+        endHint.setText(countdownCancelled
+                ? "OK — включить · Back — выйти"
+                : "OK — сейчас · Back — выйти · авто через 0:"
+                        + String.format(java.util.Locale.US, "%02d", Math.max(0, countdownLeftS)));
+    }
+
+    /** Switch to the queued next episode in place. The finished /
+     *  skipped episode's record was already written by the caller of
+     *  this method (completion handler or saveProgress). */
+    private void goNext() {
+        if (nextUrls.isEmpty()) return;
+        ui.removeCallbacks(countdownTick);
+        endPanelActive = false;
+        endPanel.setVisibility(View.GONE);
+        String u = nextUrls.poll();
+        String t = nextTitles.isEmpty() ? "" : nextTitles.poll();
+        String k = nextKeys.isEmpty() ? "" : nextKeys.poll();
+        currentUrl = u;
+        title = t != null ? t : "";
+        progressKey = k != null ? k : "";
+        if (nextUrls.isEmpty()) {
+            // The episode now starting is the last queued one:
+            // nextFinal already says whether it is the serial's last.
+        }
+        startPositionMs = 0;
+        // The next episode may have its own saved point: apply it
+        // silently (no choice panel mid-binge).
+        if (!progressKey.isEmpty()) {
+            JSONObject rec = PlayerProgressStore.get(this, progressKey);
+            if (rec != null && !rec.optBoolean("finished", false)) {
+                long saved = rec.optLong("position_ms", 0);
+                if (saved > 0) startPositionMs = Math.max(0, saved - 5000);
+            }
+        }
+        initialPlay = false;
+        prepared = false;
+        progressSavedOnExit = false;
+        if (spinner != null) spinner.setVisibility(View.VISIBLE);
+        setOsdVisible(false);
+        video.setVideoURI(Uri.parse(u));
+        video.start();
+        publishState();
+    }
+
+    /** Media Next / OSD next: immediate switch, or an honest notice
+     *  when there is no next episode. */
+    private void skipToNext() {
+        if (choosing) return;
+        if (endPanelActive) { goNext(); return; }
+        if (!nextUrls.isEmpty()) {
+            saveProgress();
+            goNext();
+        } else if (nextFinal) {
+            flashBadge("Это последняя серия");
+        } else {
+            flashBadge("Следующая серия не подготовлена");
+        }
+    }
+
+    private void flashBadge(String text) {
+        if (centerBadge == null) return;
+        centerBadge.setTextSize(30);
+        centerBadge.setText(text);
+        centerBadge.setVisibility(View.VISIBLE);
+        ui.postDelayed(() -> {
+            if (centerBadge != null && !isPausedNow()) centerBadge.setVisibility(View.GONE);
+        }, 2500);
+    }
+
+    private boolean isPausedNow() {
+        try { return prepared && video != null && !video.isPlaying(); }
+        catch (Exception e) { return false; }
+    }
+
+    /** Relay media.* key commands (AgentService.mediaKey): when the
+     *  player is open they land here directly — the AudioManager
+     *  dispatch they used before goes to the media-session stack and
+     *  demonstrably never paused this player. @return true when the
+     *  player took the key. */
+    public static boolean handleCommandKey(int keycode) {
+        PlayerActivity a = instance;
+        if (a == null || a.isFinishing() || a.video == null) return false;
+        a.ui.post(() -> {
+            switch (keycode) {
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                case KeyEvent.KEYCODE_MEDIA_PAUSE:
+                    a.togglePlayPause();
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_NEXT:
+                    a.skipToNext();
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                    a.seekBy(-SEEK_MEDIA_KEY_MS);
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_STOP:
+                    a.saveProgress();
+                    a.progressSavedOnExit = true;
+                    a.finish();
+                    break;
+                default:
+                    break;
+            }
+        });
+        return true;
+    }
+
     private int dp(int v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
@@ -349,6 +824,18 @@ public class PlayerActivity extends Activity {
         osdState.setText(playing ? "▶" : "❚❚ Пауза");
         osdTime.setText(formatTime(pos) + " / " + (dur > 0 ? formatTime(dur) : "—"));
         osdBar.setProgress(dur > 0 ? (int) (1000 * Math.max(0, pos) / dur) : 0);
+        // Big centre pause badge (0.4.6): the paused state must be
+        // visible from the sofa, not only as small OSD text. Notices
+        // (flashBadge) share the badge — don't fight them.
+        if (centerBadge != null && !choosing && !endPanelActive) {
+            if (!playing && prepared) {
+                centerBadge.setTextSize(54);
+                centerBadge.setText("❚❚");
+                centerBadge.setVisibility(View.VISIBLE);
+            } else if ("❚❚".equals(centerBadge.getText().toString())) {
+                centerBadge.setVisibility(View.GONE);
+            }
+        }
     }
 
     public static String formatTime(long ms) {
@@ -370,6 +857,61 @@ public class PlayerActivity extends Activity {
     private boolean handleTransportKey(KeyEvent event) {
         int code = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        // Resume choice (0.4.6): the panel owns the keys until the
+        // viewer decides; Back leaves without touching the record.
+        if (choosing) {
+            if (!down || event.getRepeatCount() > 0) return true;
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_LEFT:
+                    choiceOnContinue = true;
+                    styleChoiceButtons();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT:
+                    choiceOnContinue = false;
+                    styleChoiceButtons();
+                    return true;
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                    confirmResumeChoice();
+                    return true;
+                case KeyEvent.KEYCODE_BACK:
+                    finish();
+                    return true;
+                default:
+                    return true; // swallow everything while choosing
+            }
+        }
+        // Next-episode panel (0.4.6): OK goes now, Back leaves, any
+        // other key cancels the auto-advance countdown only.
+        if (endPanelActive) {
+            if (!down || event.getRepeatCount() > 0) return true;
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_CENTER:
+                case KeyEvent.KEYCODE_ENTER:
+                case KeyEvent.KEYCODE_NUMPAD_ENTER:
+                case KeyEvent.KEYCODE_MEDIA_PLAY:
+                case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
+                case KeyEvent.KEYCODE_MEDIA_NEXT:
+                    goNext();
+                    return true;
+                case KeyEvent.KEYCODE_BACK:
+                    ui.removeCallbacks(countdownTick);
+                    endPanelActive = false;
+                    endPanel.setVisibility(View.GONE);
+                    finish();
+                    return true;
+                default:
+                    if (!countdownCancelled) {
+                        countdownCancelled = true;
+                        ui.removeCallbacks(countdownTick);
+                        updateEndPanel();
+                    }
+                    return true;
+            }
+        }
         switch (code) {
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
             case KeyEvent.KEYCODE_MEDIA_PLAY:
@@ -403,6 +945,12 @@ public class PlayerActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_FAST_FORWARD:
                 if (down) seekBy(SEEK_MEDIA_KEY_MS);
                 return true;
+            case KeyEvent.KEYCODE_MEDIA_NEXT:
+                if (down && event.getRepeatCount() == 0) skipToNext();
+                return true;
+            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                if (down) seekBy(-SEEK_MEDIA_KEY_MS);
+                return true;
             case KeyEvent.KEYCODE_MEDIA_STOP:
                 if (down && event.getRepeatCount() == 0) {
                     saveProgress();
@@ -423,6 +971,8 @@ public class PlayerActivity extends Activity {
     }
 
     private void togglePlayPause() {
+        if (choosing) { confirmResumeChoice(); return; }
+        if (endPanelActive) { goNext(); return; }
         try {
             if (video.isPlaying()) {
                 video.pause();
@@ -432,6 +982,7 @@ public class PlayerActivity extends Activity {
             }
         } catch (IllegalStateException ignored) { }
         showOsd();
+        publishState();
     }
 
     private void seekBy(long deltaMs) {
@@ -444,6 +995,7 @@ public class PlayerActivity extends Activity {
             saveProgress();
         } catch (IllegalStateException ignored) { }
         showOsd();
+        publishState();
     }
 
     /** Persist the current position under progress_key (no-op without
@@ -523,6 +1075,14 @@ public class PlayerActivity extends Activity {
         ui.removeCallbacks(hideOsd);
         ui.removeCallbacks(osdTick);
         ui.removeCallbacks(progressTick);
+        ui.removeCallbacks(countdownTick);
+        if (session != null) {
+            try {
+                session.setActive(false);
+                session.release();
+            } catch (Exception ignored) { }
+            session = null;
+        }
         if (!progressSavedOnExit) saveProgress();
         abandonFocus();
         try { if (video != null) video.stopPlayback(); } catch (Exception ignored) { }
