@@ -985,6 +985,10 @@ class Relay:
                     seasonvar_api, "/api/play",
                     {"url": url, "translation": args.get("translation"),
                      "episode": args.get("episode")}, 45)
+                if data.get("ok") is False:
+                    svc_error = data.get("error") or "seasonvar_error"
+                    return done({"ok": False, "error": svc_error},
+                                ok=False, error=svc_error)
                 play = data.get("play") or {}
                 file_url = play.get("file")
                 if file_url and file_url.startswith("//"):
@@ -995,23 +999,31 @@ class Relay:
                 if not file_url:
                     return done({"ok": False, "error": "seasonvar_unresolved"},
                                 ok=False, error="seasonvar_unresolved")
-                # Player contract (0.4.6): until 0.4.5 this door sent
-                # media.play with ONLY the file url — no progress_key,
-                # so the player recorded no position and resume over
-                # the relay road could never work (Vol's live report).
-                # Compose the same extras the TV UI passes: OSD title,
-                # the shared progress key "sv|<url>|<translation>|<ep>"
-                # (the player self-resumes from its own store), and a
-                # one-deep next-episode queue resolved fresh here.
+                # Player contract (0.4.6, resolve queue 0.4.7): until
+                # 0.4.5 this door sent media.play with ONLY the file
+                # url — no progress_key, so the player recorded no
+                # position and resume over the relay road could never
+                # work (Vol's live report). Compose the same extras
+                # the TV UI passes: OSD title and the shared progress
+                # key "sv|<url>|<translation>|<ep>" (the player
+                # self-resumes from its own store), with the canonical
+                # translation/episode taken from the play reply. The
+                # next-episode queue is NOT resolved here any more:
+                # a file link baked in advance expires before the
+                # transition (secureMark rotates). Instead the player
+                # gets next_resolve_urls — this relay's own public
+                # /agent/seasonvar/play door for every remaining
+                # episode — and resolves the fresh file itself at the
+                # moment of transition (one retry on its side).
                 ep_no = play.get("episode_index") or 0
                 if not ep_no:
                     try:
                         ep_no = int(args.get("episode") or 1)
                     except (TypeError, ValueError):
                         ep_no = 1
-                tr_key = args.get("translation")
+                tr_key = play.get("translation")
                 if tr_key is None:
-                    tr_key = play.get("translation")
+                    tr_key = args.get("translation")
                 tr_key = "0" if tr_key is None else str(tr_key)
                 serial_title = play.get("serial_title") or ""
                 ep_title = play.get("title") or ""
@@ -1022,27 +1034,23 @@ class Relay:
                 }
                 total = play.get("episodes_total") or 0
                 if ep_no and total:
-                    if ep_no < total:
-                        try:
-                            ndata = await asyncio.to_thread(
-                                seasonvar_api, "/api/play",
-                                {"url": url, "translation": tr_key,
-                                 "episode": ep_no + 1}, 45)
-                            nplay = ndata.get("play") or {}
-                            nfile = nplay.get("file")
-                            if nfile and nfile.startswith("//"):
-                                nfile = "https:" + nfile
-                            if nfile and nfile != file_url:
-                                media_args["next_urls"] = [nfile]
-                                media_args["next_titles"] = [
-                                    (serial_title + " — "
-                                     + (nplay.get("title") or "")).strip(" —")]
-                                media_args["next_keys"] = [
-                                    "sv|%s|%s|%s" % (url, tr_key, ep_no + 1)]
-                                media_args["next_final"] = bool(
-                                    ep_no + 1 == total)
-                        except Exception:
-                            pass  # no next queue: playback itself is fine
+                    next_numbers = list(range(ep_no + 1, total + 1))
+                    if next_numbers:
+                        host = getattr(request, "host", "") or ""
+                        if host:
+                            media_args["next_resolve_urls"] = [
+                                "https://%s/agent/seasonvar/play?url=%s"
+                                "&translation=%s&episode=%s" % (
+                                    host, re_quote(url), re_quote(tr_key), n)
+                                for n in next_numbers]
+                        media_args["next_titles"] = [
+                            (serial_title + " — " + str(n) + " серия").strip(" —")
+                            for n in next_numbers]
+                        media_args["next_keys"] = [
+                            "sv|%s|%s|%s" % (url, tr_key, n)
+                            for n in next_numbers]
+                        # The last queued episode is the season finale.
+                        media_args["next_final"] = True
                     elif ep_no == total:
                         media_args["next_final"] = True
                 media_body = dict(body)
@@ -1417,7 +1425,7 @@ class Relay:
         (same auth pattern as /agent/update.json): the module renders
         catalog screens from the server-side service and never talks to
         seasonvar.ru itself. kind in {status, resume, updates, search,
-        serial, card, cardmeta, catalog, filters}."""
+        serial, card, cardmeta, catalog, filters, play, top}."""
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         kind = request.match_info["kind"]
@@ -1475,6 +1483,34 @@ class Relay:
                 data = await asyncio.to_thread(
                     seasonvar_api, "/api/catalog", params, 90)
                 return web.json_response({"ok": True, "catalog": data.get("catalog")})
+            if kind == "play":
+                url = request.query.get("url", "")
+                if not url:
+                    return web.json_response({"ok": False, "error": "url_required"}, status=400)
+                params = {"url": url}
+                for k in ("translation", "episode"):
+                    v = request.query.get(k)
+                    if v:
+                        params[k] = v
+                data = await asyncio.to_thread(seasonvar_api, "/api/play", params)
+                if data.get("ok") is False:
+                    return web.json_response(
+                        {"ok": False, "error": data.get("error") or "seasonvar_error"},
+                        status=int(data.get("_status", 502)))
+                return web.json_response({"ok": True, "play": data.get("play")})
+            if kind == "top":
+                period = request.query.get("period") or "day"
+                if period not in ("day", "week", "month"):
+                    period = "day"
+                data = await asyncio.to_thread(
+                    seasonvar_api, "/api/top", {"period": period})
+                if data.get("ok") is False:
+                    return web.json_response(
+                        {"ok": False, "error": data.get("error") or "seasonvar_error"},
+                        status=int(data.get("_status", 502)))
+                return web.json_response(
+                    {"ok": True, "period": data.get("period", period),
+                     "items": data.get("items", [])})
             raise web.HTTPNotFound()
         except web.HTTPException:
             raise
