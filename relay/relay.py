@@ -950,12 +950,20 @@ class Relay:
                 data = await asyncio.to_thread(seasonvar_api, "/api/search", {"q": q})
                 return done({"ok": True, "result": {"items": data.get("items", [])}})
             if action == "seasonvar.card":
+                # Now via /api/card (DESIGN-NEW.md §4.3): the service's
+                # card is the old /api/serial card plus flat serialinfo
+                # meta, so keeping it under "serial" (and adding "card")
+                # makes the result a superset of the previous form.
                 url = str(args.get("url") or "")
                 if not url:
                     return done({"ok": False, "error": "url_required"},
                                 ok=False, error="url_required")
-                data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
-                return done({"ok": True, "result": {"serial": data.get("serial")}})
+                params = {"url": url}
+                if args.get("page_id") is not None:
+                    params["page_id"] = args.get("page_id")
+                data = await asyncio.to_thread(seasonvar_api, "/api/card", params)
+                card = data.get("card")
+                return done({"ok": True, "result": {"serial": card, "card": card}})
             if action == "seasonvar.filters":
                 data = await asyncio.to_thread(seasonvar_api, "/api/filters")
                 return done({"ok": True, "result": {"filters": data.get("filters")}})
@@ -1358,8 +1366,8 @@ class Relay:
         """Device-token data door for the TV's own SeasonVar module UI
         (same auth pattern as /agent/update.json): the module renders
         catalog screens from the server-side service and never talks to
-        seasonvar.ru itself. kind in {status, updates, search, serial,
-        catalog, filters}."""
+        seasonvar.ru itself. kind in {status, resume, updates, search,
+        serial, card, cardmeta, catalog, filters}."""
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         kind = request.match_info["kind"]
@@ -1392,6 +1400,19 @@ class Relay:
                     return web.json_response({"ok": False, "error": "url_required"}, status=400)
                 data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
                 return web.json_response({"ok": True, "serial": data.get("serial")})
+            if kind == "card":
+                params = {}
+                for k in ("page_id", "url"):
+                    v = request.query.get(k)
+                    if v:
+                        params[k] = v
+                data = await asyncio.to_thread(seasonvar_api, "/api/card", params)
+                return web.json_response({"ok": True, "card": data.get("card")})
+            if kind == "cardmeta":
+                data = await asyncio.to_thread(
+                    seasonvar_api, "/api/cardmeta",
+                    {"ids": request.query.get("ids", "")})
+                return web.json_response({"ok": True, "items": data.get("items", {})})
             if kind == "filters":
                 data = await asyncio.to_thread(seasonvar_api, "/api/filters")
                 return web.json_response({"ok": True, "filters": data.get("filters")})
