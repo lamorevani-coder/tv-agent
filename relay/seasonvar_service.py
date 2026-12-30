@@ -194,7 +194,7 @@ def cached(key, ttl, producer):
 
 
 # ---------------------------------------------------------------- updates
-def get_updates(limit=20):
+def get_updates(limit=60):
     def produce():
         xml = fetch(BASE + "/rss.php")
         root = ET.fromstring(xml)
@@ -429,15 +429,45 @@ def _abs_url(u):
     return u
 
 
+def _clean_serial_title(raw):
+    """The site's <h1> is a page title, not the serial's name:
+    'Сериал Истребители (2026)/Истребители онлайн' (older pages:
+    'Сериал Истребители онлайн'). The clean title -- the one catalog
+    and search tiles show -- is the part before '/', without the
+    'Сериал ' prefix and the ' онлайн' suffix (verified live
+    2026-12-30 on serial-50455 and serial-9710)."""
+    t = re.sub(r"\s+", " ", (raw or "")).strip()
+    if t.startswith("Сериал "):
+        t = t[len("Сериал "):]
+    if "/" in t:
+        t = t.split("/", 1)[0]
+    if t.endswith(" онлайн"):
+        t = t[:-len(" онлайн")]
+    return t.strip()
+
+
 def _fetch_serial(url):
     def produce():
         html = fetch(url)
         title_m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
-        title = re.sub(r"<[^>]+>", "", title_m.group(1)).strip() if title_m else ""
+        title = _clean_serial_title(
+            re.sub(r"<[^>]+>", "", title_m.group(1)) if title_m else "")
         season_id = re.search(r'data-id-season="(\d+)"', html)
         serial_id = re.search(r'data-id-serial="(\d+)"', html)
         poster_m = re.search(r'pgs-sinfo-img[^>]*>.*?url\(([^)]+)\)', html, re.S) or \
             re.search(r'<img[^>]+src="(//cdn\.svstat\.net/[^"]*poster[^"]*)"', html)
+        poster = poster_m.group(1) if poster_m else None
+        if poster and poster.startswith("//"):
+            poster = "https:" + poster
+        if not poster and season_id:
+            # Season pages carry no poster block the parser can read
+            # (verified live 2026-12-30 on serial-50455: no sinfo img,
+            # poster came back null and the TV showed whatever its
+            # cache held). The canonical poster is the one the site
+            # itself keys by the season page id -- the catalog/search
+            # tiles and the serialinfo tooltip all use
+            # oblojka/<season_id>.jpg.
+            poster = "https://cdn.svstat.net/oblojka/%s.jpg" % season_id.group(1)
         # translations: var pl = {'0': "/playls2/...", '1': ...}
         pl = {}
         pm = re.search(r"var pl = \{(.*?)\};", html, re.S)
@@ -460,17 +490,19 @@ def _fetch_serial(url):
                     "files": _decode_playerjs_files(ep.get("file", "")),
                     "subtitle": ep.get("subtitle") or None,
                 })
-            translations.append({
-                "key": key,
-                "label": label_map.get(key),
-                "episodes": episodes,
-            })
+            tr = {"key": key, "episodes": episodes}
+            if label_map.get(key):
+                # No explicit JSON null: Android's org.json optString
+                # renders it as the literal string "null", which the
+                # client showed as a translation chip (0.4.3, live).
+                tr["label"] = label_map[key]
+            translations.append(tr)
         return {
             "title": title,
             "url": url,
             "season_id": int(season_id.group(1)) if season_id else None,
             "serial_id": int(serial_id.group(1)) if serial_id else None,
-            "poster": poster_m.group(1) if poster_m else None,
+            "poster": poster,
             "session": session_state(),
             "translations": translations,
         }
@@ -503,6 +535,11 @@ def get_card(url=None, page_id=None):
         for k, v in _meta_for_card(page_id).items():
             if card.get(k) is None:
                 card[k] = v
+        if not card.get("poster"):
+            # Safety net (same canonical URL _fetch_serial derives):
+            # the details screen must get the very poster the tiles
+            # show, never an empty field for the client to guess at.
+            card["poster"] = "https://cdn.svstat.net/oblojka/%d.jpg" % page_id
     return card
 
 
