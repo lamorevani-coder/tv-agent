@@ -4,6 +4,7 @@ import android.content.Context;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewParent;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -14,12 +15,17 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Home screen (DESIGN-NEW.md §3.1): header with the session label, an
- *  action-chip row, then poster shelves — «Продолжить просмотр» and
- *  «Мои сериалы» from LocalStore, «Обновления сегодня» from the relay.
+/** Home screen (DESIGN-NEW.md §3.1): an action-chip row, then poster
+ *  shelves — «Продолжить просмотр» and «Мои сериалы» from LocalStore,
+ *  «Обновления сегодня» from the relay. The module header (title +
+ *  session) belongs to the SeasonvarActivity shell ALONE (0.4.4:
+ *  this screen used to draw a second identical header under it).
  *  An empty shelf is not drawn at all; in its place stands one quiet,
  *  unfocusable hint line. Each shelf is a FocusGrid used as a single
- *  horizontal row (columns == tile count, poster 118x177).
+ *  horizontal row (columns == tile count, poster 118x177) inside a
+ *  HorizontalScrollView: the row scrolls sideways with focus, so
+ *  EVERY tile is reachable (0.4.3 cut the row at the screen edge --
+ *  a vertical ScrollView cannot move a wide row sideways).
  *
  *  Updates tiles may have no poster: TileView/PosterLoader derive it
  *  from page_id (cdn.svstat.net/oblojka/<id>.jpg) and otherwise draw a
@@ -32,13 +38,13 @@ import java.util.List;
 public class HomeScreen extends LinearLayout {
 
     private final ScreenHost host;
-    private final TextView sessionView;
     private final ScrollView scroller;
     private final LinearLayout continueSection;
     private final LinearLayout updatesSection;
     private final LinearLayout mySection;
     private final List<View> chips = new ArrayList<>();
     private final List<FocusGrid> shelves = new ArrayList<>();
+    private FocusGrid updatesShelf;
     private int lastChip = 0;
     private int updatesGeneration = 0;
 
@@ -49,23 +55,6 @@ public class HomeScreen extends LinearLayout {
         setBackground(Theme.backgroundGradient());
         setClipChildren(false);
         setClipToPadding(false);
-
-        // ---- header: title left, session right (§3.1)
-        LinearLayout header = new LinearLayout(ctx);
-        header.setOrientation(HORIZONTAL);
-        header.setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), 0);
-        TextView title = new TextView(ctx);
-        title.setText("SeasonVar — сериалы");
-        Theme.applyScreenTitle(title);
-        title.setFocusable(false);
-        header.addView(title, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
-        sessionView = new TextView(ctx);
-        Theme.applyMeta(sessionView);
-        sessionView.setFocusable(false);
-        header.addView(sessionView, new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        addView(header);
 
         // ---- action chips (§3.1)
         LinearLayout chipRow = new LinearLayout(ctx);
@@ -82,8 +71,10 @@ public class HomeScreen extends LinearLayout {
         // ---- shelves, the whole screen scrolls vertically (§3.1)
         scroller = new ScrollView(ctx);
         scroller.setVerticalScrollBarEnabled(false);
-        scroller.setClipChildren(false);
-        scroller.setClipToPadding(false);
+        // The viewport clips (0.4.4): unclipped, the shelves painted
+        // past the bottom edge over the shell's fixed hint line.
+        scroller.setClipChildren(true);
+        scroller.setClipToPadding(true);
         scroller.setFocusable(false);
         LinearLayout body = new LinearLayout(ctx);
         body.setOrientation(VERTICAL);
@@ -114,10 +105,10 @@ public class HomeScreen extends LinearLayout {
      *  is re-read through the host. Safe to call on every re-entry. */
     public void refresh() {
         Context ctx = getContext();
-        sessionView.setText(host.sessionLabel());
-        host.refreshSession(() -> sessionView.setText(host.sessionLabel()));
+        host.refreshSession(null); // the shell header shows the label
 
         shelves.clear();
+        updatesShelf = null;
         fillShelf(continueSection, "Продолжить просмотр",
                 LocalStore.getAllProgress(ctx),
                 "Продолжить пока нечего — откройте сериал из каталога.");
@@ -189,16 +180,27 @@ public class HomeScreen extends LinearLayout {
         FocusGrid shelf = new FocusGrid(ctx, Math.max(1, items.length()));
         shelf.setGapsDp(16, 0);
         shelf.setVerticalScrollBarEnabled(false);
-        wireShelf(shelf, section);
+        // The row lives in a HorizontalScrollView (0.4.4): focus moves
+        // tile to tile through the whole list and the strip follows,
+        // instead of the row ending at the screen's right edge.
+        HorizontalScrollView strip = new HorizontalScrollView(ctx);
+        strip.setHorizontalScrollBarEnabled(false);
+        strip.setFocusable(false);
+        strip.setClipChildren(true);
+        strip.setClipToPadding(true);
+        wireShelf(shelf, section, strip);
         shelf.setTiles(items, Theme.POSTER_SHELF_W_DP, Theme.POSTER_SHELF_H_DP);
         if (shelf.getTileCount() == 0) { // every item lacked a title (§2.2)
             showShelfHint(section, emptyHint);
             return;
         }
         shelf.setColumns(Math.max(1, shelf.getTileCount()));
-        section.addView(shelf, new LayoutParams(
+        strip.addView(shelf, new HorizontalScrollView.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        section.addView(strip, new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         shelves.add(shelf);
+        if (section == updatesSection) updatesShelf = shelf;
     }
 
     private void showShelfHint(LinearLayout section, String text) {
@@ -214,7 +216,8 @@ public class HomeScreen extends LinearLayout {
         section.addView(hint, lp);
     }
 
-    private void wireShelf(FocusGrid shelf, LinearLayout section) {
+    private void wireShelf(FocusGrid shelf, LinearLayout section,
+                           HorizontalScrollView strip) {
         shelf.setOnTileClickListener((tile, data, index) -> openTile(data));
         shelf.setOnTileLongClickListener((tile, data, index) -> {
             if (data == null) return false;
@@ -225,9 +228,25 @@ public class HomeScreen extends LinearLayout {
             });
             return true;
         });
-        shelf.setOnTileFocusListener((tile, data, index) ->
-                scroller.post(() -> scroller.smoothScrollTo(0,
-                        Math.max(0, section.getTop() - Theme.dp(getContext(), 8)))));
+        shelf.setOnTileFocusListener((tile, data, index) -> {
+            scroller.post(() -> scroller.smoothScrollTo(0,
+                    Math.max(0, section.getTop() - Theme.dp(getContext(), 8))));
+            // Keep the focused tile fully inside the horizontal strip:
+            // the tile's left is its offset inside the FocusGrid's
+            // single row (the grid sits at the strip's content origin).
+            strip.post(() -> {
+                int pad = Theme.dp(getContext(), 16);
+                int left = tile.getLeft();
+                int right = left + tile.getWidth();
+                int viewL = strip.getScrollX();
+                int viewR = viewL + strip.getWidth();
+                int target = viewL;
+                if (left < viewL + pad) target = Math.max(0, left - pad);
+                else if (right > viewR - pad)
+                    target = Math.max(0, right - strip.getWidth() + pad);
+                if (target != viewL) strip.smoothScrollTo(target, 0);
+            });
+        });
     }
 
     private void openTile(JSONObject data) {
@@ -265,12 +284,7 @@ public class HomeScreen extends LinearLayout {
 
     private void focusUpdates() {
         // «Обновления» chip: jump to today's shelf, or toast its hint state.
-        for (FocusGrid shelf : shelves) {
-            if (shelf.getParent() == updatesSection) {
-                shelf.restoreFocus();
-                return;
-            }
-        }
+        if (updatesShelf != null && updatesShelf.restoreFocus()) return;
         host.toast("Сегодня пока без обновлений");
     }
 

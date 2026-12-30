@@ -184,11 +184,11 @@ public class TileView extends FrameLayout {
             return;
         }
         PosterLoader.get(getContext()).load(poster,
-                emptyToNull(data.optString("poster", "")),
+                emptyToNull(SeasonvarClient.str(data, "poster")),
                 data.optInt("page_id", 0),
                 Theme.dp(getContext(), posterWdp),
                 Theme.dp(getContext(), posterHdp));
-        title.setText(data.optString("title", ""));
+        title.setText(SeasonvarClient.str(data, "title"));
         refreshOptionalRows();
     }
 
@@ -208,7 +208,7 @@ public class TileView extends FrameLayout {
                 else tile.put(key, value);
             } catch (Exception ignored) { }
         }
-        if (metaData.has("title")) title.setText(tile.optString("title", ""));
+        if (metaData.has("title")) title.setText(SeasonvarClient.str(tile, "title"));
         refreshOptionalRows();
     }
 
@@ -227,7 +227,7 @@ public class TileView extends FrameLayout {
         JSONObject d = tile;
         Context ctx = getContext();
 
-        String en = d == null ? "" : d.optString("title_en", "");
+        String en = d == null ? "" : SeasonvarClient.str(d, "title_en");
         titleEn.setText(en);
         titleEn.setVisibility(en.isEmpty() ? GONE : VISIBLE);
 
@@ -281,7 +281,7 @@ public class TileView extends FrameLayout {
         if (d == null) return "";
         StringBuilder sb = new StringBuilder();
         appendPart(sb, yearString(d));
-        appendPart(sb, d.optString("country", "").trim());
+        appendPart(sb, SeasonvarClient.str(d, "country"));
         appendPart(sb, genresString(d.opt("genres")));
         return sb.toString();
     }

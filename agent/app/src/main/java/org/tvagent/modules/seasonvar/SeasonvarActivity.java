@@ -68,8 +68,12 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackground(Theme.backgroundGradient());
-        root.setClipChildren(false);
-        root.setClipToPadding(false);
+        // Header and hint line are FIXED zones (0.4.4): the shell clips
+        // at its own bounds and at the container's, so a screen can
+        // never paint over them (0.4.3 screens did, live on TV). The
+        // focus-scale overflow lives deeper, inside each grid.
+        root.setClipChildren(true);
+        root.setClipToPadding(true);
 
         // ---- header: module title left, session status right (§3.1)
         LinearLayout header = new LinearLayout(this);
@@ -94,8 +98,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
 
         // ---- screen container
         container = new FrameLayout(this);
-        container.setClipChildren(false);
-        container.setClipToPadding(false);
+        container.setClipChildren(true);
+        container.setClipToPadding(true);
         root.addView(container, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 

@@ -25,6 +25,21 @@ public final class SeasonvarClient {
             .readTimeout(20, TimeUnit.SECONDS)
             .build();
 
+    /** String field that treats an explicit JSON null as absent.
+     *  Android's org.json optString returns the literal string "null"
+     *  for a JSON null value; in 0.4.3 that leaked onto the details
+     *  screen as a translation chip reading «null» and turned a null
+     *  poster into the unusable URL "null", defeating the page-id
+     *  fallback. Every user-visible string from a payload goes
+     *  through here. */
+    public static String str(JSONObject o, String key) {
+        if (o == null) return "";
+        Object v = o.opt(key);
+        if (v == null || v == JSONObject.NULL) return "";
+        String s = v.toString().trim();
+        return "null".equals(s) ? "" : s;
+    }
+
     public static JSONObject get(Context ctx, String kind, String query) throws Exception {
         Prefs prefs = Prefs.load(ctx);
         String base = Updater.httpBase(prefs.relayUrl);

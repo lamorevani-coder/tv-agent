@@ -85,8 +85,14 @@ public class FocusGrid extends ScrollView {
         this.columns = Math.max(1, columns);
         setFillViewport(true);
         setVerticalScrollBarEnabled(false);
-        setClipChildren(false);      // focused tile scales x1.06 over the gaps
-        setClipToPadding(false);
+        // The viewport clips its content (0.4.4): in 0.4.3 clipping was
+        // off here, so scrolled tiles painted outside the grid's own
+        // bounds -- over the shell header above and the hint line
+        // below on the live TV. The x1.06 focus scale still overflows
+        // NEIGHBOURS inside the viewport: the inner GridLayout keeps
+        // clipChildren=false below.
+        setClipChildren(true);
+        setClipToPadding(true);
         setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
         setFocusable(false);
 

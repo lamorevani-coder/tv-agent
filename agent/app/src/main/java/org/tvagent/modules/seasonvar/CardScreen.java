@@ -138,8 +138,11 @@ public class CardScreen extends LinearLayout {
         // ---- right zone: scrollable, fields only when present (§3.4)
         rightScroll = new ScrollView(ctx);
         rightScroll.setVerticalScrollBarEnabled(false);
-        rightScroll.setClipChildren(false);
-        rightScroll.setClipToPadding(false);
+        // The scroll viewport MUST clip (0.4.4): with clipping off, the
+        // episode rows painted past the bottom edge over the shell's
+        // fixed hint line on the live TV (0.4.3).
+        rightScroll.setClipChildren(true);
+        rightScroll.setClipToPadding(true);
         rightScroll.setFocusable(false);
         LinearLayout right = new LinearLayout(ctx);
         right.setOrientation(VERTICAL);
@@ -296,7 +299,7 @@ public class CardScreen extends LinearLayout {
 
     /** A card without a title is not rendered at all (§2.2). */
     private static boolean usable(JSONObject data) {
-        return data != null && !data.optString("title", "").isEmpty();
+        return data != null && !SeasonvarClient.str(data, "title").isEmpty();
     }
 
     private void showError(String text) {
@@ -310,8 +313,9 @@ public class CardScreen extends LinearLayout {
     // ----------------------------------------------------------------- render
     private void render(JSONObject data) {
         card = data;
-        serialTitle = data.optString("title", url);
-        posterUrl = emptyToNull(data.optString("poster", ""));
+        serialTitle = SeasonvarClient.str(data, "title");
+        if (serialTitle.isEmpty()) serialTitle = url;
+        posterUrl = emptyToNull(SeasonvarClient.str(data, "poster"));
         pageId = data.optInt("page_id", 0);
         if (pageId <= 0) pageId = pageIdHint;
 
@@ -320,7 +324,7 @@ public class CardScreen extends LinearLayout {
                 Theme.dp(getContext(), Theme.POSTER_DETAIL_H_DP));
 
         titleView.setText(serialTitle);
-        String original = data.optString("title_en", "").trim();
+        String original = SeasonvarClient.str(data, "title_en");
         originalView.setText(original);
         originalView.setVisibility(original.isEmpty() ? GONE : VISIBLE);
 
@@ -330,7 +334,7 @@ public class CardScreen extends LinearLayout {
 
         buildRatings(data);
 
-        String description = data.optString("description", "").trim();
+        String description = SeasonvarClient.str(data, "description");
         descriptionView.setText(description);
         descriptionView.setVisibility(description.isEmpty() ? GONE : VISIBLE);
 
@@ -349,7 +353,7 @@ public class CardScreen extends LinearLayout {
     private static String buildMetaLine(JSONObject d) {
         StringBuilder sb = new StringBuilder();
         appendPart(sb, yearString(d));
-        appendPart(sb, d.optString("country", "").trim());
+        appendPart(sb, SeasonvarClient.str(d, "country"));
         appendPart(sb, genresString(d.opt("genres")));
         return sb.toString();
     }
@@ -476,7 +480,7 @@ public class CardScreen extends LinearLayout {
         for (int t = 0; t < trs.length(); t++) {
             JSONObject tr = trs.optJSONObject(t);
             if (tr == null) continue;
-            String label = tr.optString("label", "").trim();
+            String label = SeasonvarClient.str(tr, "label");
             if (label.isEmpty()) label = "Озвучка " + (t + 1);
             final int index = t;
             TextView chip = new TextView(ctx);

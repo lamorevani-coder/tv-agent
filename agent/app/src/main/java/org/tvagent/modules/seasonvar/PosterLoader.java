@@ -29,8 +29,8 @@ import java.util.concurrent.Executors;
  *
  *  Posters come straight from the site CDN (the relay never proxies
  *  images): memory LRU of the visible window plus a disk cache in the
- *  module's own cache directory, keyed by page_id when known and by a
- *  URL hash otherwise, capped and evicted oldest-first. Bitmaps are
+ *  module's own cache directory, keyed by a hash of the source URL,
+ *  capped and evicted oldest-first. Bitmaps are
  *  decoded downsampled to the target tile size; full-size originals are
  *  never held in memory. A 404 (the catalog builds poster URLs without
  *  checking they exist) is remembered for the session, so scrolling a
@@ -91,6 +91,19 @@ public final class PosterLoader {
         diskDir = new File(app.getCacheDir(), DISK_DIR);
         //noinspection ResultOfMethodCallIgnored
         diskDir.mkdirs();
+        // One-time cleanup of the pre-0.4.4 cache files, which were
+        // keyed by page_id alone (p<id>.jpg): bytes fetched for one
+        // URL were served for every URL of that id, with no TTL --
+        // a single crossed fetch poisoned a serial's poster on every
+        // screen until the cache filled up. URL-keyed files (u<sha1>)
+        // make that class of error impossible; the old files are
+        // simply deleted, posters re-fetch on demand.
+        File[] legacy = diskDir.listFiles(
+                (d, name) -> name.matches("p\\d+\\.jpg"));
+        if (legacy != null) for (File f : legacy) {
+            //noinspection ResultOfMethodCallIgnored
+            f.delete();
+        }
     }
 
     // ------------------------------------------------------------- loading
@@ -190,9 +203,12 @@ public final class PosterLoader {
         synchronized (memory) { memory.put(key, bitmap); }
     }
 
+    /** Disk entries are keyed by the URL they were fetched from --
+     *  never by page_id alone (see the constructor: the id-only key
+     *  crossed posters between screens in 0.4.3). The pageId
+     *  parameter is kept for signature stability and ignored. */
     private File diskFile(int pageId, String url) {
-        String name = pageId > 0 ? "p" + pageId : "u" + sha1(url);
-        return new File(diskDir, name + ".jpg");
+        return new File(diskDir, "u" + sha1(url) + ".jpg");
     }
 
     private byte[] readDisk(int pageId, String url) {
