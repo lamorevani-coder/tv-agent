@@ -995,9 +995,59 @@ class Relay:
                 if not file_url:
                     return done({"ok": False, "error": "seasonvar_unresolved"},
                                 ok=False, error="seasonvar_unresolved")
+                # Player contract (0.4.6): until 0.4.5 this door sent
+                # media.play with ONLY the file url — no progress_key,
+                # so the player recorded no position and resume over
+                # the relay road could never work (Vol's live report).
+                # Compose the same extras the TV UI passes: OSD title,
+                # the shared progress key "sv|<url>|<translation>|<ep>"
+                # (the player self-resumes from its own store), and a
+                # one-deep next-episode queue resolved fresh here.
+                ep_no = play.get("episode_index") or 0
+                if not ep_no:
+                    try:
+                        ep_no = int(args.get("episode") or 1)
+                    except (TypeError, ValueError):
+                        ep_no = 1
+                tr_key = args.get("translation")
+                if tr_key is None:
+                    tr_key = play.get("translation")
+                tr_key = "0" if tr_key is None else str(tr_key)
+                serial_title = play.get("serial_title") or ""
+                ep_title = play.get("title") or ""
+                media_args = {
+                    "url": file_url,
+                    "title": (serial_title + " — " + ep_title).strip(" —"),
+                    "progress_key": "sv|%s|%s|%s" % (url, tr_key, ep_no),
+                }
+                total = play.get("episodes_total") or 0
+                if ep_no and total:
+                    if ep_no < total:
+                        try:
+                            ndata = await asyncio.to_thread(
+                                seasonvar_api, "/api/play",
+                                {"url": url, "translation": tr_key,
+                                 "episode": ep_no + 1}, 45)
+                            nplay = ndata.get("play") or {}
+                            nfile = nplay.get("file")
+                            if nfile and nfile.startswith("//"):
+                                nfile = "https:" + nfile
+                            if nfile and nfile != file_url:
+                                media_args["next_urls"] = [nfile]
+                                media_args["next_titles"] = [
+                                    (serial_title + " — "
+                                     + (nplay.get("title") or "")).strip(" —")]
+                                media_args["next_keys"] = [
+                                    "sv|%s|%s|%s" % (url, tr_key, ep_no + 1)]
+                                media_args["next_final"] = bool(
+                                    ep_no + 1 == total)
+                        except Exception:
+                            pass  # no next queue: playback itself is fine
+                    elif ep_no == total:
+                        media_args["next_final"] = True
                 media_body = dict(body)
                 media_body["action"] = "media.play"
-                media_body["args"] = {"url": file_url}
+                media_body["args"] = media_args
                 if device in self.guarded:
                     resp = await self.memory.handle(
                         request, device, ws, media_body, send)
@@ -1016,7 +1066,7 @@ class Relay:
                         resp = web.json_response(payload)
                     return (resp, "executed" if ok else "failed",
                             None if ok else payload.get("error"))
-                reply = await send("media.play", {"url": file_url})
+                reply = await send("media.play", media_args)
                 ok = isinstance(reply, dict) and reply.get("ok") is True
                 if ok and isinstance(reply.get("result"), dict):
                     reply = dict(reply)
