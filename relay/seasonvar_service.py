@@ -618,10 +618,20 @@ def get_play(url, translation=None, episode=None):
             if _probe_ok(cand):
                 file_chosen, file_idx = cand, i
                 break
+    # Position of the chosen episode (0.4.6): the relay composes the
+    # player's resume key and next-episode queue from these two
+    # numbers; without them "next" could only be guessed.
+    ep_index = 0
+    for i, cand in enumerate(episodes):
+        if cand is ep:
+            ep_index = i + 1
+            break
     return {
         "file": file_chosen,
         "source_count": len(candidates),
         "source_chosen": file_idx,
+        "episode_index": ep_index,
+        "episodes_total": len(episodes),
         "title": ep.get("title"),
         "subtitle": ep.get("subtitle"),
         "episode_id": ep.get("id"),
