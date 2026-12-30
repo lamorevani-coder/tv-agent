@@ -36,6 +36,7 @@ public final class LocalStore {
     static final String KEY_PROGRESS = "watch_progress";
     static final String KEY_TRANSLATION_PREFS = "translation_prefs";
     static final String KEY_SEARCH_HISTORY = "search_history";
+    static final String KEY_SEASON_PREFS = "season_prefs";
 
     public static final int MAX_PROGRESS = 24;       // §3.5
     public static final int MAX_SEARCH_HISTORY = 8;  // §3.3
@@ -294,6 +295,30 @@ public final class LocalStore {
         JSONObject map = readObject(store(ctx), KEY_TRANSLATION_PREFS);
         map.remove(url);
         store(ctx).edit().putString(KEY_TRANSLATION_PREFS, map.toString()).apply();
+    }
+
+    // --------------------------------------- last chosen season (0.4.8)
+    /** The season page the viewer last chose for a serial, keyed by
+     *  the site's serial_id (stable across the serial's season
+     *  pages, unlike the per-season URLs everything else keys on).
+     *  The card opens on the remembered season when it is opened
+     *  without a deep link: the catalog/search tiles point at the
+     *  LATEST season's page, and a viewer who switched to season 3
+     *  yesterday should not have to switch again today. */
+    public static synchronized String getLastSeasonUrl(Context ctx, int serialId) {
+        if (serialId <= 0) return null;
+        JSONObject map = readObject(store(ctx), KEY_SEASON_PREFS);
+        String value = map.optString(String.valueOf(serialId), "");
+        return value.isEmpty() ? null : value;
+    }
+
+    public static synchronized void setLastSeasonUrl(Context ctx, int serialId,
+                                                     String seasonUrl) {
+        if (serialId <= 0 || seasonUrl == null || seasonUrl.isEmpty()) return;
+        JSONObject map = readObject(store(ctx), KEY_SEASON_PREFS);
+        try { map.put(String.valueOf(serialId), seasonUrl); }
+        catch (Exception ignored) { }
+        store(ctx).edit().putString(KEY_SEASON_PREFS, map.toString()).apply();
     }
 
     // ------------------------------------------------ search history (§3.3)

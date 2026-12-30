@@ -66,8 +66,9 @@ public class CatalogScreen extends LinearLayout {
         setBackground(Theme.backgroundGradient());
         setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
                 Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        setClipChildren(false);
-        setClipToPadding(false);
+        // Clipping ON at the root (0.4.8): see FocusLine's note.
+        setClipChildren(true);
+        setClipToPadding(true);
 
         // ---- filter panel (left, §3.2)
         LinearLayout panelColumn = new LinearLayout(ctx);
@@ -96,8 +97,8 @@ public class CatalogScreen extends LinearLayout {
         // ---- tile grid (right, §3.2)
         LinearLayout gridColumn = new LinearLayout(ctx);
         gridColumn.setOrientation(VERTICAL);
-        gridColumn.setClipChildren(false);
-        gridColumn.setClipToPadding(false);
+        gridColumn.setClipChildren(true);
+        gridColumn.setClipToPadding(true);
         grid = new FocusGrid(ctx, COLUMNS);
         grid.setGapsDp(14, 18);
         grid.setOnTileClickListener((tile, data, index) -> openTile(data));

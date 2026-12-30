@@ -43,8 +43,10 @@ public class TopScreen extends LinearLayout {
         setBackground(Theme.backgroundGradient());
         setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
                 Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        setClipChildren(false);
-        setClipToPadding(false);
+        // Clipping ON at the root (0.4.8): no zone of this screen
+        // may paint over another zone (see FocusLine's note).
+        setClipChildren(true);
+        setClipToPadding(true);
 
         LinearLayout headRow = new LinearLayout(ctx);
         headRow.setOrientation(HORIZONTAL);

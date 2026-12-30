@@ -169,8 +169,26 @@ public final class PosterLoader {
             try {
                 byte[] bytes = readDisk(pageId, url);
                 if (bytes == null) {
-                    bytes = fetch(url);
-                    if (bytes != null) writeDisk(pageId, url, bytes);
+                    try {
+                        bytes = fetch(url);
+                        if (bytes != null) writeDisk(pageId, url, bytes);
+                    } catch (NotFound nf) {
+                        // Canonical fallback (0.4.8): a feed URL the CDN
+                        // answers 404 must not condemn the tile when the
+                        // site's own canonical poster for the page id
+                        // exists (live case: the top feed's
+                        // oblojka/small/51841.jpg is 404 while
+                        // oblojka/51841.jpg serves the JPEG; in 0.4.7
+                        // the tile stayed a placeholder). One attempt,
+                        // under the canonical URL's own cache key; a
+                        // second 404 propagates and the ORIGINAL url is
+                        // what the negative set remembers.
+                        String canonical = posterUrlForPageId(pageId);
+                        if (canonical == null || canonical.equals(url)
+                                || negative.contains(canonical)) throw nf;
+                        bytes = fetch(canonical);
+                        if (bytes != null) writeDisk(pageId, canonical, bytes);
+                    }
                 }
                 if (bytes != null) bitmap = decodeSampled(bytes, targetW, targetH);
                 if (bytes != null && bitmap == null) negative.add(url); // undecodable: don't retry

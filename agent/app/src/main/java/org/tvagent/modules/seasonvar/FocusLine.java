@@ -4,6 +4,7 @@ import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -23,8 +24,27 @@ import org.tvagent.PlayerActivity;
  *  120 ms so fast DPAD scrolling does not repaint the bar per tile.
  *
  *  A screen may pass an explicit context string (My Updates: «3 новых
- *  серии · последняя: 8 серия»); it replaces the LocalStore context. */
+ *  серии · последняя: 8 серия»); it replaces the LocalStore context.
+ *
+ *  Fixed zone (0.4.8): in 0.4.7 the bar's height was content-driven
+ *  (three wrap-content TextViews whose line counts change with the
+ *  focused tile) and every screen root had clipping off, so on the
+ *  live TV the bar's text painted OVER the next shelf row / shelf
+ *  heading instead of sitting in a reserved zone (Vol's photos of
+ *  Home and Top). The bar now has a FIXED height — room for a 2-line
+ *  title, the meta line and the context line is reserved whether or
+ *  not the current tile fills them — an opaque background in the
+ *  screen gradient's bottom colour, and a divider on top: its zone
+ *  is its own at every focus position, and a focus change can no
+ *  longer move any sibling's layout by a single pixel. */
 public class FocusLine extends LinearLayout {
+
+    /** Reserved height: padding 10 + divider 1 + title (2 lines at
+     *  22sp ≈ 27dp) 54 + meta margin 3 + meta line (14sp ≈ 17) +
+     *  context margin 2 + context line 17 + padding 4. */
+    public static final int FIXED_HEIGHT_DP = 108;
+    private static final int TITLE_H_DP = 54;
+    private static final int LINE_H_DP = 17;
 
     private final TextView titleView;
     private final TextView metaView;
@@ -36,15 +56,25 @@ public class FocusLine extends LinearLayout {
         super(ctx);
         setOrientation(VERTICAL);
         setFocusable(false);
+        setBackgroundColor(Theme.BG_DEEP);
+        setClipChildren(true);
+        setClipToPadding(true);
         setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 10),
                 Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 4));
+
+        View divider = new View(ctx);
+        divider.setBackgroundColor(Theme.BORDER);
+        divider.setFocusable(false);
+        addView(divider, new LayoutParams(LayoutParams.MATCH_PARENT,
+                Math.max(1, Theme.dp(ctx, 1))));
 
         titleView = new TextView(ctx);
         Theme.style(titleView, 22, Theme.TEXT, true);
         titleView.setMaxLines(2);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         titleView.setFocusable(false);
-        addView(titleView);
+        addView(titleView, new LayoutParams(
+                LayoutParams.MATCH_PARENT, Theme.dp(ctx, TITLE_H_DP)));
 
         metaView = new TextView(ctx);
         Theme.applyMeta(metaView);
@@ -52,7 +82,7 @@ public class FocusLine extends LinearLayout {
         metaView.setEllipsize(TextUtils.TruncateAt.END);
         metaView.setFocusable(false);
         LayoutParams metaLp = new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+                LayoutParams.MATCH_PARENT, Theme.dp(ctx, LINE_H_DP));
         metaLp.topMargin = Theme.dp(ctx, 3);
         addView(metaView, metaLp);
 
@@ -62,11 +92,19 @@ public class FocusLine extends LinearLayout {
         contextView.setEllipsize(TextUtils.TruncateAt.END);
         contextView.setFocusable(false);
         LayoutParams ctxLp = new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+                LayoutParams.MATCH_PARENT, Theme.dp(ctx, LINE_H_DP));
         ctxLp.topMargin = Theme.dp(ctx, 2);
         addView(contextView, ctxLp);
 
         render(null, null);
+    }
+
+    /** The zone never negotiates its height: exactly FIXED_HEIGHT_DP
+     *  whatever the parent offers and whatever text is inside. */
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(
+                Theme.dp(getContext(), FIXED_HEIGHT_DP), MeasureSpec.EXACTLY));
     }
 
     /** Show this tile (coalesced); null clears the line. */

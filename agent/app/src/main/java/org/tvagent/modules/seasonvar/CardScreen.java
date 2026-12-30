@@ -51,8 +51,10 @@ public class CardScreen extends LinearLayout {
             Pattern.compile("/serial-(\\d+)-");
 
     private final ScreenHost host;
-    private final String url;
-    private final int pageIdHint;
+    /** Current season page; the season selector (0.4.8) re-points it
+     *  in place, so it is not final. */
+    private String url;
+    private int pageIdHint;
 
     private final TextView status;
     private final TextView retryButton;
@@ -69,6 +71,8 @@ public class CardScreen extends LinearLayout {
     private final TextView directorView;
     private final TextView actorsView;
     private boolean actorsExpanded;
+    private final HorizontalScrollView seasonsScroll;
+    private final LinearLayout seasonsRow;
     private final LinearLayout translationsRow;
     private final TextView episodesHeading;
     private final GridLayout episodesGrid;
@@ -78,6 +82,18 @@ public class CardScreen extends LinearLayout {
     private String serialTitle = "";
     private String posterUrl;
     private int pageId;
+    private int serialId;
+    /** Season selector (0.4.8): the card's season_pages from the
+     *  service, the index of THIS page's season in it, and the chips. */
+    private JSONArray seasonPages;
+    private int seasonIndex = -1;
+    private final List<TextView> seasonChips = new ArrayList<>();
+    /** True between a season switch arming focus and render()'s post
+     *  honouring it (focus lands on the selected season chip). */
+    private boolean seasonFocusArmed;
+    /** The remembered-season redirect may fire at most once per card
+     *  instance, and only on a plain (non-deep-linked) open. */
+    private boolean seasonRedirectDone;
     private int translationIndex = -1;
     private final List<TextView> translationChips = new ArrayList<>();
     private int generation = 0;
@@ -111,8 +127,9 @@ public class CardScreen extends LinearLayout {
         setBackground(Theme.backgroundGradient());
         setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
                 Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        setClipChildren(false);
-        setClipToPadding(false);
+        // Clipping ON at the root (0.4.8): see FocusLine's note.
+        setClipChildren(true);
+        setClipToPadding(true);
 
         // ---- loading / error state, replaced by content once data lands
         status = new TextView(ctx);
@@ -127,8 +144,8 @@ public class CardScreen extends LinearLayout {
 
         content = new LinearLayout(ctx);
         content.setOrientation(HORIZONTAL);
-        content.setClipChildren(false);
-        content.setClipToPadding(false);
+        content.setClipChildren(true);
+        content.setClipToPadding(true);
         content.setVisibility(GONE);
         addView(content, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
 
@@ -166,8 +183,8 @@ public class CardScreen extends LinearLayout {
         rightScroll.setFocusable(false);
         LinearLayout right = new LinearLayout(ctx);
         right.setOrientation(VERTICAL);
-        right.setClipChildren(false);
-        right.setClipToPadding(false);
+        right.setClipChildren(true);
+        right.setClipToPadding(true);
         rightScroll.addView(right, new ScrollView.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         LayoutParams rightLp = new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f);
@@ -217,9 +234,26 @@ public class CardScreen extends LinearLayout {
         actorsView.setFocusableInTouchMode(false);
         actorsView.setClickable(true);
         actorsView.setOnClickListener(v -> toggleActors());
-        actorsView.setOnFocusChangeListener((v, hasFocus) -> actorsView.setBackground(
-                hasFocus ? Theme.focusBackground(ctx, 0x00000000) : null));
+        actorsView.setOnFocusChangeListener((v, hasFocus) -> {
+            actorsView.setBackground(
+                    hasFocus ? Theme.focusBackground(ctx, 0x00000000) : null);
+            if (hasFocus) scrollToChild(actorsView);
+        });
         right.addView(actorsView, rightRowLp(ctx, 6));
+
+        // Season selector (0.4.8): a chip row in the same flow as the
+        // translation chips, directly above them; built by
+        // buildSeasons() and visible only when the service named more
+        // than one season page for this serial.
+        seasonsScroll = new HorizontalScrollView(ctx);
+        seasonsScroll.setHorizontalScrollBarEnabled(false);
+        seasonsScroll.setFocusable(false);
+        seasonsScroll.setVisibility(GONE);
+        seasonsRow = new LinearLayout(ctx);
+        seasonsRow.setOrientation(HORIZONTAL);
+        seasonsScroll.addView(seasonsRow, new HorizontalScrollView.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        right.addView(seasonsScroll, rightRowLp(ctx, 14));
 
         HorizontalScrollView chipsScroll = new HorizontalScrollView(ctx);
         chipsScroll.setHorizontalScrollBarEnabled(false);
@@ -429,11 +463,58 @@ public class CardScreen extends LinearLayout {
         favoriteButton.setText(LocalStore.isFavorite(getContext(), url)
                 ? "Убрать из моих сериалов" : "В мои сериалы");
 
+        serialId = data.optInt("serial_id", 0);
+        buildSeasons(data);
+        if (handleSeasonMemory()) return; // remembered season loading
+
         buildTranslations();
         status.setVisibility(GONE);
         retryButton.setVisibility(GONE);
         content.setVisibility(VISIBLE);
-        post(() -> { if (!deepFocusArmed) focusEntry(); });
+        post(() -> {
+            if (deepFocusArmed) return; // buildEpisodes owns this landing
+            if (seasonFocusArmed) {
+                seasonFocusArmed = false;
+                focusSelectedSeasonChip();
+                return;
+            }
+            focusEntry();
+        });
+    }
+
+    /** Season memory (0.4.8): on a plain open (no deep link — a deep
+     *  link names its season page exactly and always wins), if the
+     *  viewer last chose a DIFFERENT season of this serial and that
+     *  season is in the card's own season list, go there instead of
+     *  landing on whatever season page the tile pointed at. Fires at
+     *  most once per card instance. Otherwise records the opened
+     *  season as the serial's last one. @return true when a redirect
+     *  load was started and render must stop here. */
+    private boolean handleSeasonMemory() {
+        if (serialId <= 0) return false;
+        if (!seasonRedirectDone) {
+            seasonRedirectDone = true;
+            if (deepEpisode <= 0 && deepTranslationKey == null) {
+                String remembered = LocalStore.getLastSeasonUrl(getContext(), serialId);
+                if (remembered != null && !remembered.equals(url)
+                        && seasonPageUrl(remembered) != null) {
+                    switchSeason(remembered);
+                    return true;
+                }
+            }
+        }
+        LocalStore.setLastSeasonUrl(getContext(), serialId, url);
+        return false;
+    }
+
+    /** The season_pages entry for a URL, or null when not listed. */
+    private JSONObject seasonPageUrl(String seasonUrl) {
+        if (seasonPages == null || seasonUrl == null) return null;
+        for (int i = 0; i < seasonPages.length(); i++) {
+            JSONObject sp = seasonPages.optJSONObject(i);
+            if (sp != null && seasonUrl.equals(sp.optString("url", ""))) return sp;
+        }
+        return null;
     }
 
     /** Meta line "год · страна · жанры" from present fields only — no
@@ -572,6 +653,139 @@ public class CardScreen extends LinearLayout {
         return v.toString().trim();
     }
 
+    // ------------------------------------------------------------- seasons
+    /** Season chips from the card's season_pages (service 0.4.8: the
+     *  season page's own switcher block, parsed server-side). The row
+     *  exists only when the serial has more than one season page; the
+     *  selected chip is THIS page's season — matched by page_id, then
+     *  by URL, then by the service's season_number. Switching reloads
+     *  the card in place on the chosen season's page: its
+     *  translations and episodes are that season's own, the «N серий»
+     *  heading counts that season, and progress / «Продолжить» key on
+     *  the season page URL exactly as everywhere else in the module —
+     *  so a deep link or a continue-tile, which already carry the
+     *  season page URL, land on the right season with the right chip
+     *  selected and need no translation. */
+    private void buildSeasons(JSONObject data) {
+        seasonPages = data.optJSONArray("season_pages");
+        seasonsRow.removeAllViews();
+        seasonChips.clear();
+        seasonIndex = -1;
+        if (seasonPages == null || seasonPages.length() <= 1) {
+            seasonsScroll.setVisibility(GONE);
+            return;
+        }
+        Context ctx = getContext();
+        int byNumber = data.optInt("season_number", 0);
+        for (int i = 0; i < seasonPages.length(); i++) {
+            JSONObject sp = seasonPages.optJSONObject(i);
+            if (sp != null && (sp.optInt("page_id", 0) == pageId
+                    || url.equals(sp.optString("url", ""))))
+                seasonIndex = i;
+        }
+        if (seasonIndex < 0 && byNumber > 0) {
+            for (int i = 0; i < seasonPages.length(); i++) {
+                JSONObject sp = seasonPages.optJSONObject(i);
+                if (sp != null && sp.optInt("season", 0) == byNumber) {
+                    seasonIndex = i;
+                    break;
+                }
+            }
+        }
+        for (int i = 0; i < seasonPages.length(); i++) {
+            JSONObject sp = seasonPages.optJSONObject(i);
+            if (sp == null) continue;
+            int season = sp.optInt("season", 0);
+            if (season <= 0) continue;
+            final int index = i;
+            final String seasonUrl = sp.optString("url", "");
+            TextView chip = new TextView(ctx);
+            chip.setText(season + " " + TileView.seasonsWord(season));
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setFocusable(true);
+            chip.setFocusableInTouchMode(false);
+            chip.setClickable(true);
+            chip.setOnClickListener(v -> {
+                if (index != seasonIndex && !seasonUrl.isEmpty())
+                    switchSeason(seasonUrl);
+            });
+            chip.setOnFocusChangeListener((v, hasFocus) -> {
+                styleSeasonChip(chip, index, hasFocus);
+                if (hasFocus) scrollToChild(chip);
+            });
+            chip.setTag(index);
+            seasonChips.add(chip);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, Theme.dp(ctx, CHIP_H_DP));
+            if (seasonsRow.getChildCount() > 0)
+                lp.leftMargin = Theme.dp(ctx, 10);
+            seasonsRow.addView(chip, lp);
+        }
+        if (seasonChips.isEmpty()) {
+            seasonsScroll.setVisibility(GONE);
+            seasonIndex = -1;
+            return;
+        }
+        seasonsScroll.setVisibility(VISIBLE);
+        refreshSeasonChips();
+    }
+
+    private void refreshSeasonChips() {
+        for (TextView chip : seasonChips) {
+            Object tag = chip.getTag();
+            styleSeasonChip(chip, tag instanceof Integer ? (Integer) tag : -1,
+                    chip.hasFocus());
+        }
+    }
+
+    /** Same language as the translation chips: amber for the current
+     *  season, amber frame for a focused other season. */
+    private void styleSeasonChip(TextView chip, int index, boolean focused) {
+        Context ctx = getContext();
+        boolean active = index == seasonIndex;
+        Theme.applyChipText(chip, active);
+        chip.setBackground(focused && !active
+                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
+                : Theme.chipBackground(ctx, active));
+        if (focused && !active) chip.setTextColor(Theme.TEXT);
+        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
+                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+    }
+
+    /** Reload this card on another season's page, in place: the back
+     *  stack keeps ONE card for the serial, and focus lands on the
+     *  newly selected season chip so the viewer sees where they
+     *  arrived. Deep-link state is cleared — a season switch is a
+     *  fresh plain open of that season. */
+    private void switchSeason(String seasonUrl) {
+        if (seasonUrl == null || seasonUrl.isEmpty() || seasonUrl.equals(url))
+            return;
+        url = seasonUrl;
+        pageIdHint = pageIdFromUrl(seasonUrl);
+        pageId = 0;
+        card = null;
+        translationIndex = -1;
+        deepEpisode = 0;
+        deepTranslationKey = null;
+        seasonFocusArmed = true;
+        load();
+    }
+
+    private void focusSelectedSeasonChip() {
+        for (TextView chip : seasonChips) {
+            Object tag = chip.getTag();
+            if (tag instanceof Integer && (Integer) tag == seasonIndex) {
+                chip.post(() -> {
+                    chip.requestFocus();
+                    scrollToChild(chip);
+                });
+                return;
+            }
+        }
+        focusEntry();
+    }
+
     // ----------------------------------------------------- translations/episodes
     private JSONArray translations() {
         return card == null ? null : card.optJSONArray("translations");
@@ -634,7 +848,10 @@ public class CardScreen extends LinearLayout {
             chip.setFocusableInTouchMode(false);
             chip.setClickable(true);
             chip.setOnClickListener(v -> selectTranslation(index));
-            chip.setOnFocusChangeListener((v, hasFocus) -> styleChip(chip, index, hasFocus));
+            chip.setOnFocusChangeListener((v, hasFocus) -> {
+                styleChip(chip, index, hasFocus);
+                if (hasFocus) scrollToChild(chip);
+            });
             chip.setTag(index);
             translationChips.add(chip);
             LayoutParams lp = new LayoutParams(
@@ -756,17 +973,21 @@ public class CardScreen extends LinearLayout {
     }
 
     /** Keep the focused episode inside the right zone's viewport. */
+    /** Scroll the right column so the focused element is fully
+     *  inside the viewport (the column is taller than the screen on
+     *  long cards). 0.4.8: the platform's own mechanism
+     *  (requestChildRectangleOnScreen) replaces the hand-summed
+     *  smoothScrollTo — in 0.4.7 two mechanisms competed (the custom
+     *  scroll on episode focus, the platform's focus-scroll on top)
+     *  and the resting position could leave the translation chips
+     *  row half-clipped at the viewport top (Vol's «Невский» photo).
+     *  Every focusable in the column — actors, season chips,
+     *  translation chips, episode tiles — now goes through this one
+     *  call, and a focused element always ends up FULLY visible. */
     private void scrollToChild(View child) {
-        rightScroll.post(() -> {
-            int y = 0;
-            View v = child;
-            while (v != null && v != rightScroll) {
-                y += v.getTop();
-                v = v.getParent() instanceof View ? (View) v.getParent() : null;
-            }
-            rightScroll.smoothScrollTo(0,
-                    Math.max(0, y - Theme.dp(getContext(), 40)));
-        });
+        rightScroll.post(() -> rightScroll.requestChildRectangleOnScreen(
+                child, new android.graphics.Rect(
+                        0, 0, child.getWidth(), child.getHeight()), false));
     }
 
     static String episodesWord(int n) {

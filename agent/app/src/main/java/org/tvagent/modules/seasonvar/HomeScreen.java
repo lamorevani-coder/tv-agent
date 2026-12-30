@@ -1,6 +1,7 @@
 package org.tvagent.modules.seasonvar;
 
 import android.content.Context;
+import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewParent;
@@ -37,7 +38,12 @@ import java.util.List;
  *  row, down from its last row to the next shelf. */
 public class HomeScreen extends LinearLayout {
 
+    /** Chip strip height: 16 top + chip (16sp text + 9+9 padding
+     *  ≈ 38) + 8 bottom, as the row's own padding used to give. */
+    private static final int CHIP_STRIP_H_DP = 62;
+
     private final ScreenHost host;
+    private final HorizontalScrollView chipStrip;
     private final ScrollView scroller;
     private final LinearLayout continueSection;
     private final LinearLayout updatesSection;
@@ -54,22 +60,40 @@ public class HomeScreen extends LinearLayout {
         this.host = host;
         setOrientation(VERTICAL);
         setBackground(Theme.backgroundGradient());
-        setClipChildren(false);
-        setClipToPadding(false);
+        // Clipping ON at the root (0.4.8): with it off, shelf content
+        // painted across the chip row on the live TV (Vol's photo) --
+        // no zone of this screen may draw over another zone.
+        setClipChildren(true);
+        setClipToPadding(true);
 
-        // ---- action chips (§3.1)
+        // ---- action chips (§3.1), in their own horizontal strip
+        // (0.4.8): the row used to be a plain LinearLayout whose chips
+        // were sized by their text with no overflow protection and no
+        // clipping; now the row lives in a fixed-height clipped strip
+        // that scrolls sideways with focus, exactly like a shelf, so
+        // a chip is never wider than its text, never cut by a
+        // neighbour and never overlaps the shelf below.
+        chipStrip = new HorizontalScrollView(ctx);
+        chipStrip.setHorizontalScrollBarEnabled(false);
+        chipStrip.setFocusable(false);
+        chipStrip.setClipChildren(true);
+        chipStrip.setClipToPadding(true);
         LinearLayout chipRow = new LinearLayout(ctx);
         chipRow.setOrientation(HORIZONTAL);
-        chipRow.setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 16),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 8));
-        chipRow.setClipChildren(false);
+        chipRow.setGravity(Gravity.CENTER_VERTICAL);
+        chipRow.setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), 0,
+                Theme.dp(ctx, Theme.OVERSCAN_X_DP), 0);
+        chipRow.setClipChildren(true);
         addChip(chipRow, "Каталог", host::goCatalog);
         addChip(chipRow, "Поиск", host::goSearch);
         addChip(chipRow, "Мои сериалы", host::goMySeries);
         addChip(chipRow, "Мои обновления", host::goMyUpdates);
         addChip(chipRow, "Топ", host::goTop);
         addChip(chipRow, "Обновления", this::focusUpdates);
-        addView(chipRow);
+        chipStrip.addView(chipRow, new HorizontalScrollView.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT));
+        addView(chipStrip, new LayoutParams(
+                LayoutParams.MATCH_PARENT, Theme.dp(ctx, CHIP_STRIP_H_DP)));
 
         // ---- shelves, the whole screen scrolls vertically (§3.1)
         scroller = new ScrollView(ctx);
@@ -295,7 +319,13 @@ public class HomeScreen extends LinearLayout {
         chip.setClickable(true);
         final int index = chips.size();
         chip.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) lastChip = index;
+            if (hasFocus) {
+                lastChip = index;
+                // Keep the focused chip fully inside the strip (0.4.8).
+                chipStrip.post(() -> chipStrip.requestChildRectangleOnScreen(
+                        chip, new android.graphics.Rect(
+                                0, 0, chip.getWidth(), chip.getHeight()), false));
+            }
             chip.setBackground(hasFocus
                     ? Theme.accentBackground(ctx) : Theme.chipBackground(ctx, false));
             chip.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
