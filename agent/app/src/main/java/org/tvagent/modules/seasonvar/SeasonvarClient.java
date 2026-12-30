@@ -58,6 +58,39 @@ public final class SeasonvarClient {
         return get(ctx, "serial", "?url=" + java.net.URLEncoder.encode(serialUrl, "UTF-8"));
     }
 
+    /** Full serial card (DESIGN-NEW.md §2.3, §4.3): everything serial()
+     *  returns plus the honest meta block. Addressed by the season page
+     *  url and/or by page_id; both parameters are passed through as-is,
+     *  each only when actually given. */
+    public static JSONObject card(Context ctx, String serialUrl, int pageId) throws Exception {
+        StringBuilder q = new StringBuilder();
+        if (serialUrl != null && !serialUrl.isEmpty())
+            q.append(q.length() == 0 ? "?" : "&").append("url=").append(enc(serialUrl));
+        if (pageId > 0)
+            q.append(q.length() == 0 ? "?" : "&").append("page_id=").append(pageId);
+        return get(ctx, "card", q.length() == 0 ? null : q.toString());
+    }
+
+    /** Batch tile enrichment (DESIGN-NEW.md §2.4, §4.3): a map
+     *  page_id -> meta block, served only from the service's ready
+     *  cache; ids without a cached record are simply absent from the
+     *  map. Never called with an empty list. */
+    public static JSONObject cardmeta(Context ctx, int[] ids) throws Exception {
+        if (ids == null || ids.length == 0)
+            return new JSONObject().put("ok", true).put("cardmeta", new JSONObject());
+        StringBuilder q = new StringBuilder("?ids=");
+        boolean first = true;
+        for (int id : ids) {
+            if (id <= 0) continue;
+            if (!first) q.append(',');
+            q.append(id);
+            first = false;
+        }
+        if (first)
+            return new JSONObject().put("ok", true).put("cardmeta", new JSONObject());
+        return get(ctx, "cardmeta", q.toString());
+    }
+
     /** Account lists (/resume on the site) via the relay door. Fails
      *  with session_required while the service runs as guest. */
     public static JSONObject resume(Context ctx) throws Exception {

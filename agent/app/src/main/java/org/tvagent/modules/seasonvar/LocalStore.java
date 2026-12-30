@@ -1,0 +1,296 @@
+package org.tvagent.modules.seasonvar;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** All local state of the SeasonVar module (DESIGN-NEW.md §3.5, §3.6,
+ *  §5.2): the only class that touches SharedPreferences. Everything
+ *  lives in the module's own "module_seasonvar" file and never leaves
+ *  the device — favorites, progress and preferences have no service
+ *  endpoints and are never merged with the site account's lists.
+ *
+ *  Compatibility with module 0.4.x is contractual:
+ *   - favorites stay in "my_series": a JSONArray of {url, title}
+ *     objects, extended with poster/page_id only when known at add
+ *     time; old {url, title} records remain valid;
+ *   - the single-slot resume keys last_url/last_title/last_episode/
+ *     last_episode_title/last_translation keep being written exactly
+ *     as SeasonvarModule.saveResume did, because the relay command
+ *     seasonvar.resume reads them. The per-series progress list is an
+ *     additional key, written in the same edit.
+ *
+ *  Static API, Context passed in (module style); every read tolerates
+ *  a missing or corrupt value by returning an empty result. */
+public final class LocalStore {
+    private LocalStore() { }
+
+    public static final String PREFS = "module_seasonvar";
+
+    static final String KEY_MY_SERIES = "my_series";
+    static final String KEY_PROGRESS = "watch_progress";
+    static final String KEY_TRANSLATION_PREFS = "translation_prefs";
+    static final String KEY_SEARCH_HISTORY = "search_history";
+
+    public static final int MAX_PROGRESS = 24;       // §3.5
+    public static final int MAX_SEARCH_HISTORY = 8;  // §3.3
+
+    public static SharedPreferences store(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    // ------------------------------------------------------ my series (§3.6)
+    public static synchronized JSONArray getMySeries(Context ctx) {
+        return readArray(store(ctx), KEY_MY_SERIES);
+    }
+
+    public static synchronized boolean isFavorite(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return false;
+        JSONArray mine = getMySeries(ctx);
+        for (int i = 0; i < mine.length(); i++) {
+            JSONObject it = mine.optJSONObject(i);
+            if (it != null && url.equals(it.optString("url"))) return true;
+        }
+        return false;
+    }
+
+    public static synchronized void addToMySeries(Context ctx, String url, String title) {
+        addToMySeries(ctx, url, title, null, 0);
+    }
+
+    /** New favorites go first: the screen shows newest first (§3.6) and
+     *  insertion order is the only timestamp old records have. Unknown
+     *  poster/page_id are omitted, never stored as placeholders. */
+    public static synchronized void addToMySeries(Context ctx, String url, String title,
+                                                  String poster, int pageId) {
+        if (url == null || url.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        try {
+            JSONObject entry = new JSONObject()
+                    .put("url", url)
+                    .put("title", title == null ? "" : title);
+            if (poster != null && !poster.isEmpty()) entry.put("poster", poster);
+            if (pageId > 0) entry.put("page_id", pageId);
+            next.put(entry);
+            JSONArray mine = getMySeries(ctx);
+            for (int i = 0; i < mine.length(); i++) {
+                JSONObject it = mine.optJSONObject(i);
+                if (it != null && !url.equals(it.optString("url"))) next.put(it);
+            }
+        } catch (Exception ignored) { }
+        store(ctx).edit().putString(KEY_MY_SERIES, next.toString()).apply();
+    }
+
+    /** Add from a tile/serial JSONObject (url, title, poster, page_id). */
+    public static synchronized void addToMySeries(Context ctx, JSONObject serial) {
+        if (serial == null) return;
+        String poster = serial.optString("poster", "");
+        addToMySeries(ctx, serial.optString("url", ""), serial.optString("title", ""),
+                poster.isEmpty() ? null : poster, serial.optInt("page_id", 0));
+    }
+
+    public static synchronized void removeFromMySeries(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        JSONArray mine = getMySeries(ctx);
+        for (int i = 0; i < mine.length(); i++) {
+            JSONObject it = mine.optJSONObject(i);
+            if (it != null && !url.equals(it.optString("url"))) next.put(it);
+        }
+        store(ctx).edit().putString(KEY_MY_SERIES, next.toString()).apply();
+    }
+
+    /** @return the favorite state after the toggle. */
+    public static synchronized boolean toggleFavorite(Context ctx, String url, String title,
+                                                      String poster, int pageId) {
+        if (isFavorite(ctx, url)) {
+            removeFromMySeries(ctx, url);
+            return false;
+        }
+        addToMySeries(ctx, url, title, poster, pageId);
+        return true;
+    }
+
+    // ------------------------------------------------- watch progress (§3.5)
+    /** All progress records, most recently watched first. Each record:
+     *  url, title, translation, episode (1-based), episode_title,
+     *  updated_at; page_id/poster/episodes_total/position_ms only when
+     *  known. Position is stored when a caller honestly has one; the
+     *  module never invents it (§3.5). */
+    public static synchronized JSONArray getAllProgress(Context ctx) {
+        return readArray(store(ctx), KEY_PROGRESS);
+    }
+
+    public static synchronized JSONObject getProgress(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return null;
+        JSONArray all = getAllProgress(ctx);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject it = all.optJSONObject(i);
+            if (it != null && url.equals(it.optString("url"))) return it;
+        }
+        return null;
+    }
+
+    public static synchronized void saveProgress(Context ctx, String url, String title,
+                                                 String translation, int episode,
+                                                 String episodeTitle) {
+        saveProgress(ctx, url, title, 0, null, translation, episode, episodeTitle, 0, -1);
+    }
+
+    /** Record that an episode was started. Also writes the legacy
+     *  last_* keys in the same edit: seasonvar.resume depends on them. */
+    public static synchronized void saveProgress(Context ctx, String url, String title,
+                                                 int pageId, String poster, String translation,
+                                                 int episode, String episodeTitle,
+                                                 int episodesTotal, long positionMs) {
+        if (url == null || url.isEmpty()) return;
+        String tr = translation == null ? "0" : translation;
+        JSONArray next = new JSONArray();
+        try {
+            JSONObject entry = new JSONObject()
+                    .put("url", url)
+                    .put("title", title == null ? "" : title)
+                    .put("translation", tr)
+                    .put("episode", episode)
+                    .put("episode_title", episodeTitle == null ? "" : episodeTitle)
+                    .put("updated_at", System.currentTimeMillis());
+            if (pageId > 0) entry.put("page_id", pageId);
+            if (poster != null && !poster.isEmpty()) entry.put("poster", poster);
+            if (episodesTotal > 0) entry.put("episodes_total", episodesTotal);
+            if (positionMs >= 0) entry.put("position_ms", positionMs);
+            next.put(entry);
+            JSONArray all = getAllProgress(ctx);
+            for (int i = 0; i < all.length() && next.length() < MAX_PROGRESS; i++) {
+                JSONObject it = all.optJSONObject(i);
+                if (it != null && !url.equals(it.optString("url"))) next.put(it);
+            }
+        } catch (Exception ignored) { }
+        store(ctx).edit()
+                .putString(KEY_PROGRESS, next.toString())
+                .putString("last_url", url)
+                .putString("last_title", title == null ? "" : title)
+                .putString("last_episode_title", episodeTitle == null ? "" : episodeTitle)
+                .putInt("last_episode", episode)
+                .putString("last_translation", tr)
+                .apply();
+    }
+
+    public static synchronized void removeProgress(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        JSONArray all = getAllProgress(ctx);
+        for (int i = 0; i < all.length(); i++) {
+            JSONObject it = all.optJSONObject(i);
+            if (it != null && !url.equals(it.optString("url"))) next.put(it);
+        }
+        SharedPreferences.Editor e = store(ctx).edit()
+                .putString(KEY_PROGRESS, next.toString());
+        // Keep last_* honest too: a removed "continue" must not resurface
+        // through seasonvar.resume.
+        if (url.equals(store(ctx).getString("last_url", "")))
+            e.remove("last_url").remove("last_title").remove("last_episode")
+                    .remove("last_episode_title").remove("last_translation");
+        e.apply();
+    }
+
+    /** Legacy single-slot resume for seasonvar.resume, byte-compatible
+     *  with SeasonvarModule.resumeState; null when nothing was watched. */
+    public static synchronized JSONObject resumeState(Context ctx) {
+        SharedPreferences p = store(ctx);
+        String url = p.getString("last_url", "");
+        if (url == null || url.isEmpty()) return null;
+        try {
+            return new JSONObject()
+                    .put("url", url)
+                    .put("title", p.getString("last_title", ""))
+                    .put("episode_title", p.getString("last_episode_title", ""))
+                    .put("episode", p.getInt("last_episode", 0))
+                    .put("translation", p.getString("last_translation", "0"));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ----------------------------------------- preferred translation (§3.4)
+    /** @return the stored translation key for this serial, or null. */
+    public static synchronized String getPreferredTranslation(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return null;
+        JSONObject map = readObject(store(ctx), KEY_TRANSLATION_PREFS);
+        String value = map.optString(url, "");
+        return value.isEmpty() ? null : value;
+    }
+
+    public static synchronized void setPreferredTranslation(Context ctx, String url,
+                                                            String translation) {
+        if (url == null || url.isEmpty() || translation == null) return;
+        JSONObject map = readObject(store(ctx), KEY_TRANSLATION_PREFS);
+        try { map.put(url, translation); } catch (Exception ignored) { }
+        store(ctx).edit().putString(KEY_TRANSLATION_PREFS, map.toString()).apply();
+    }
+
+    public static synchronized void clearPreferredTranslation(Context ctx, String url) {
+        if (url == null || url.isEmpty()) return;
+        JSONObject map = readObject(store(ctx), KEY_TRANSLATION_PREFS);
+        map.remove(url);
+        store(ctx).edit().putString(KEY_TRANSLATION_PREFS, map.toString()).apply();
+    }
+
+    // ------------------------------------------------ search history (§3.3)
+    /** Recent queries, newest first, at most MAX_SEARCH_HISTORY. */
+    public static synchronized List<String> getSearchHistory(Context ctx) {
+        List<String> out = new ArrayList<>();
+        JSONArray arr = readArray(store(ctx), KEY_SEARCH_HISTORY);
+        for (int i = 0; i < arr.length(); i++) {
+            String q = arr.optString(i, "");
+            if (!q.isEmpty()) out.add(q);
+        }
+        return out;
+    }
+
+    public static synchronized void addSearchQuery(Context ctx, String query) {
+        if (query == null) return;
+        String q = query.trim();
+        if (q.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        next.put(q);
+        for (String old : getSearchHistory(ctx)) {
+            if (next.length() >= MAX_SEARCH_HISTORY) break;
+            if (!old.equalsIgnoreCase(q)) next.put(old);
+        }
+        store(ctx).edit().putString(KEY_SEARCH_HISTORY, next.toString()).apply();
+    }
+
+    public static synchronized void removeSearchQuery(Context ctx, String query) {
+        if (query == null) return;
+        JSONArray next = new JSONArray();
+        for (String old : getSearchHistory(ctx))
+            if (!old.equalsIgnoreCase(query.trim())) next.put(old);
+        store(ctx).edit().putString(KEY_SEARCH_HISTORY, next.toString()).apply();
+    }
+
+    public static synchronized void clearSearchHistory(Context ctx) {
+        store(ctx).edit().remove(KEY_SEARCH_HISTORY).apply();
+    }
+
+    // ------------------------------------------------------------- helpers
+    private static JSONArray readArray(SharedPreferences p, String key) {
+        try {
+            return new JSONArray(p.getString(key, "[]"));
+        } catch (Exception e) {
+            return new JSONArray();
+        }
+    }
+
+    private static JSONObject readObject(SharedPreferences p, String key) {
+        try {
+            return new JSONObject(p.getString(key, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+}

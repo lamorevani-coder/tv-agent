@@ -18,10 +18,15 @@ import org.tvagent.modules.media.MediaModule;
  *  account) exists only on the server; this module never sees the site,
  *  its cookies or any credentials.
  *
- *  Own state (SharedPreferences "module_seasonvar"), per the module
- *  contract: enabled flag (owner-only, like every module), "my series"
- *  list, preferred translation per serial, and the last watched episode
- *  for seasonvar.resume. Nothing of it leaves the TV.
+ *  Own state lives in LocalStore (DESIGN-NEW.md §5.1-5.2), the only
+ *  class that touches the module's "module_seasonvar"
+ *  SharedPreferences: enabled flag (owner-only, like every module),
+ *  "my series" list, preferred translation per serial, and the last
+ *  watched episode for seasonvar.resume. saveResume/resumeState below
+ *  are thin wrappers over LocalStore; the storage keys and the shape
+ *  of every seasonvar.* answer are unchanged from module 0.4.x
+ *  (favorites stay in "my_series" as a JSONArray of {url, title},
+ *  resume keeps the legacy last_* keys). Nothing of it leaves the TV.
  *
  *  Remote seasonvar.updates/search/card are normally answered relay-side
  *  by the service; the handlers below are the same data through the
@@ -30,7 +35,7 @@ import org.tvagent.modules.media.MediaModule;
  *  (fresh playlist at press time); the local fallback plays the file
  *  from a freshly fetched card through the existing player. */
 public final class SeasonvarModule implements TvModule {
-    static final String PREFS = "module_seasonvar";
+    static final String PREFS = LocalStore.PREFS;
 
     private final Context app;
     private final SharedPreferences prefs;
@@ -46,7 +51,7 @@ public final class SeasonvarModule implements TvModule {
     }
 
     static SharedPreferences store(Context ctx) {
-        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return LocalStore.store(ctx);
     }
 
     public static boolean isEnabled(Context ctx) {
@@ -65,29 +70,32 @@ public final class SeasonvarModule implements TvModule {
     }
 
     /** Last watched episode, or null. Stored by the module UI and by
-     *  seasonvar.play fallbacks; read by seasonvar.resume. */
-    static JSONObject resumeState(SharedPreferences p) {
-        String url = p.getString("last_url", "");
-        if (url.isEmpty()) return null;
-        try {
-            return new JSONObject()
-                    .put("url", url)
-                    .put("title", p.getString("last_title", ""))
-                    .put("episode_title", p.getString("last_episode_title", ""))
-                    .put("episode", p.getInt("last_episode", 0))
-                    .put("translation", p.getString("last_translation", "0"));
-        } catch (Exception e) { return null; }
+     *  seasonvar.play fallbacks (LocalStore.saveProgress writes the
+     *  legacy last_* keys this reads, via LocalStore.resumeState);
+     *  read by seasonvar.resume. Same {url, title, episode_title,
+     *  episode, translation} shape as module 0.4.x. */
+    static JSONObject resumeState(Context ctx) {
+        return LocalStore.resumeState(ctx);
     }
 
-    private JSONObject resumeState() { return resumeState(prefs); }
+    private JSONObject resumeState() { return resumeState(app); }
 
-    static void saveResume(SharedPreferences p, String url, String title,
+    static void saveResume(Context ctx, String url, String title,
                            String episodeTitle, int episode, String translation) {
-        p.edit().putString("last_url", url).putString("last_title", title)
-                .putString("last_episode_title", episodeTitle)
-                .putInt("last_episode", episode)
-                .putString("last_translation", translation == null ? "0" : translation)
-                .apply();
+        LocalStore.saveProgress(ctx, url, title, translation, episode, episodeTitle);
+    }
+
+    /** "My series" favorites (the "my_series" key), via LocalStore. */
+    static JSONArray mySeries(Context ctx) {
+        return LocalStore.getMySeries(ctx);
+    }
+
+    static void addToMySeries(Context ctx, String url, String title) {
+        LocalStore.addToMySeries(ctx, url, title);
+    }
+
+    static void removeFromMySeries(Context ctx, String url) {
+        LocalStore.removeFromMySeries(ctx, url);
     }
 
     @Override public JSONObject handle(String action, JSONObject args) throws Exception {
@@ -164,7 +172,7 @@ public final class SeasonvarModule implements TvModule {
                 String file = ep.optString("file", "");
                 if (file.isEmpty()) throw new Exception("module_error: episode_file_unresolved");
                 if (!MediaModule.canPlay(app)) throw new Exception("module_error: media_disabled");
-                saveResume(prefs, url, serial.optString("title", ""),
+                saveResume(app, url, serial.optString("title", ""),
                         ep.optString("title", ""), idx + 1, tr.optString("key", "0"));
                 app.startActivity(new Intent(app, PlayerActivity.class)
                         .putExtra("url", file).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));

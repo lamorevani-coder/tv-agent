@@ -1,582 +1,265 @@
 package org.tvagent.modules.seasonvar;
 
 import android.app.Activity;
-import android.app.AlertDialog;
-import android.content.Intent;
-import android.content.SharedPreferences;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.graphics.drawable.GradientDrawable;
+import android.content.Context;
 import android.os.Bundle;
-import android.view.Gravity;
-import android.widget.Button;
-import android.widget.EditText;
-import android.widget.ImageView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import org.json.JSONArray;
 import org.json.JSONObject;
-import org.tvagent.PlayerActivity;
-import org.tvagent.R;
-import org.tvagent.modules.media.MediaModule;
 
-import java.io.InputStream;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-import okhttp3.OkHttpClient;
-import okhttp3.Request;
-import okhttp3.Response;
+/** SeasonVar module screen shell and navigator (DESIGN-NEW.md §5.1):
+ *  the slimmed-down replacement for the old all-in-one Activity. It
+ *  owns only the frame — the Theme gradient, the header with the
+ *  module title and the session status, the screen container, the
+ *  navigation stack and the remote-hint line — and implements
+ *  ScreenHost for the screen classes (HomeScreen, CatalogScreen,
+ *  SearchScreen, MySeriesScreen, CardScreen), which do all rendering.
+ *
+ *  Navigation is a stack home -> catalog/search/myseries -> card.
+ *  A pushed screen stays alive (only detached from the container), so
+ *  Back re-attaches the same instance and puts focus back on the view
+ *  that held it when the screen was left (§1.4); Back on home exits.
+ *
+ *  Entry point is unchanged: the same Activity name the manifest
+ *  already registers (not exported), started with no extras by
+ *  EnterCord Home and by the seasonvar.open command. Data comes only
+ *  through SeasonvarClient, as before; the Activity itself reads
+ *  nothing but the service status for the header. */
+public final class SeasonvarActivity extends Activity implements ScreenHost {
 
-/** SeasonVar module screen: catalog, search, series card, episode choice.
- *
- *  Renders ONLY relay data (SeasonvarClient); the activity never contacts
- *  seasonvar.ru and knows nothing about accounts or credentials. Episode
- *  buttons show the site's own episode titles verbatim — quality is
- *  labelled per episode there ("1 серия SD/FullHD …"), there is no
- *  separate quality picker because the site itself has none.
- *
- *  Playback uses the file URL from the freshly fetched card (the card is
- *  loaded at screen-open, so its playlist is fresh) and the existing
- *  player (PlayerActivity) — the player is not modified. The relay-side
- *  seasonvar.play command performs the same resolution server-side at
- *  press time for agent-driven playback. */
-public final class SeasonvarActivity extends Activity {
+    private enum Kind { HOME, CATALOG, SEARCH, MY_SERIES, CARD }
+
+    private static final class Entry {
+        final Kind kind;
+        final View screen;
+        /** View that held focus when this screen was covered. */
+        View lastFocus;
+
+        Entry(Kind kind, View screen) {
+            this.kind = kind;
+            this.screen = screen;
+        }
+    }
+
     private final ExecutorService io = Executors.newSingleThreadExecutor();
-    private final OkHttpClient http = new OkHttpClient();
-    private LinearLayout content;
-    private TextView status;
-    private SharedPreferences prefs;
+    private final Deque<Entry> stack = new ArrayDeque<>();
+
+    private FrameLayout container;
+    private TextView sessionView;
+    /** Raw session value of the service status: guest/account/premium. */
     private String session = "guest";
-    private boolean inCard = false;
-    private boolean inFilters = false;
-    private boolean inResults = false;
-    // Catalog filter state (mirrors the site's own filter axes).
-    private String catOrigin = "all";
-    private String catCountry = null;
-    private Integer catGenre = null;
-    private String catGenreName = null;
-    private Integer catYear = null;
-    private String catSort = "added";
-    private JSONObject filtersCache = null;
+    /** premium_until of the status, only when the service sent it. */
+    private String premiumUntil;
 
-    private interface Picker { void pick(int i); }
-
-    private static String originLabel(String key) {
-        switch (key) {
-            case "russian": return "Российские";
-            case "foreign": return "Зарубежные";
-            default: return "Все сериалы";
-        }
-    }
-
-    private static String sortLabel(String key) {
-        switch (key) {
-            case "popularity": return "По популярности";
-            case "kinopoisk": return "По Кинопоиску";
-            case "imdb": return "По IMDb";
-            case "year": return "По году";
-            case "title": return "По названию";
-            default: return "По добавлению";
-        }
-    }
-
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-    private void label(String text, int sp, int color) {
-        TextView v = new TextView(this);
-        v.setText(text);
-        v.setTextSize(sp);
-        v.setTextColor(color);
-        v.setPadding(0, dp(6), 0, dp(6));
-        content.addView(v);
-    }
-
-    private Button button(String text, Runnable action) {
-        Button b = new Button(this);
-        b.setBackgroundResource(R.drawable.home_button);
-        b.setBackgroundTintList(null);
-        b.setTextColor(getColorStateList(R.color.home_button_text));
-        b.setTextSize(17);
-        b.setGravity(Gravity.CENTER_VERTICAL | Gravity.START);
-        b.setPadding(dp(20), dp(10), dp(20), dp(10));
-        b.setMinHeight(dp(50));
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setFocusable(true);
-        b.setFocusableInTouchMode(true);
-        b.setOnClickListener(v -> action.run());
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-        lp.bottomMargin = dp(10);
-        content.addView(b, lp);
-        return b;
-    }
-
-    private void toast(String text) {
-        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
-    }
-
+    // ------------------------------------------------------------ lifecycle
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        prefs = SeasonvarModule.store(this);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{0xff142e50, 0xff091526, 0xff071322}));
-        root.setPadding(dp(36), dp(24), dp(36), dp(24));
+        root.setBackground(Theme.backgroundGradient());
+        root.setClipChildren(false);
+        root.setClipToPadding(false);
+
+        // ---- header: module title left, session status right (§3.1)
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setPadding(Theme.dp(this, Theme.OVERSCAN_X_DP),
+                Theme.dp(this, Theme.OVERSCAN_Y_DP),
+                Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, 6));
         TextView title = new TextView(this);
         title.setText("SeasonVar — сериалы");
-        title.setTextSize(26);
-        title.setTextColor(0xffffffff);
-        root.addView(title);
-        status = new TextView(this);
-        status.setTextSize(14);
-        status.setTextColor(0xffcbd6ee);
-        status.setText("Загрузка…");
-        root.addView(status);
-        ScrollView scroll = new ScrollView(this);
-        content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        scroll.addView(content);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, -1));
+        Theme.applyScreenTitle(title);
+        title.setFocusable(false);
+        header.addView(title, new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        sessionView = new TextView(this);
+        Theme.applyMeta(sessionView);
+        sessionView.setFocusable(false);
+        sessionView.setText(sessionLabel());
+        header.addView(sessionView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(header);
+
+        // ---- screen container
+        container = new FrameLayout(this);
+        container.setClipChildren(false);
+        container.setClipToPadding(false);
+        root.addView(container, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- remote-hint line: never focusable, never steals focus (§3.0)
+        TextView hints = new TextView(this);
+        hints.setText("OK — открыть · Back — назад · Удержание OK — меню");
+        Theme.applyHint(hints);
+        hints.setFocusable(false);
+        hints.setPadding(Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, 6),
+                Theme.dp(this, Theme.OVERSCAN_X_DP),
+                Theme.dp(this, Theme.OVERSCAN_Y_DP));
+        root.addView(hints);
+
         setContentView(root);
-        showHome();
-        io.execute(() -> {
-            String s = "guest";
-            try { s = SeasonvarClient.status(this).optString("session", "guest"); }
-            catch (Exception ignored) { }
-            final String fs = s;
-            runOnUiThread(() -> {
-                session = fs;
-                status.setText("account".equals(fs) || "premium".equals(fs)
-                        ? "Сессия: аккаунт" + ("premium".equals(fs) ? " (Premium)" : "")
-                        : "Сессия: гость (без входа в аккаунт)");
-                showHome();
-            });
-        });
+
+        // Home first; its constructor already asks for a session
+        // refresh, but the header must not depend on one screen.
+        goHome();
+        refreshSession(null);
     }
 
     @Override public void onBackPressed() {
-        if (inCard) { inCard = false; showHome(); }
-        else if (inResults) { inResults = false; showCatalogFilters(); }
-        else if (inFilters) { inFilters = false; showHome(); }
-        else super.onBackPressed();
-    }
-
-    private void clear() { content.removeAllViews(); }
-
-    private void showHome() {
-        inCard = false;
-        inFilters = false;
-        inResults = false;
-        clear();
-        button("Обновления сегодня", this::showUpdates);
-        button("Каталог сериалов", this::showCatalogFilters);
-        button("Поиск сериала", this::showSearchDialog);
-        button("Мои сериалы", this::showMySeries);
-        JSONObject resume = SeasonvarModule.resumeState(prefs);
-        if (resume != null) {
-            button("Продолжить: " + resume.optString("title", "") + " — "
-                    + resume.optString("episode_title", ""), () ->
-                    openSerial(resume.optString("url", "")));
-        }
-        if (!"guest".equals(session)) {
-            button("Списки аккаунта (Хочу посмотреть / история)", this::showAccountLists);
-        }
-        if (content.getChildCount() > 0) content.getChildAt(0).requestFocus();
-    }
-
-    private void busy(String text) {
-        clear();
-        label(text, 16, 0xffcbd6ee);
-    }
-
-    private void showUpdates() {
-        busy("Загружаю обновления…");
-        io.execute(() -> {
-            try {
-                JSONArray items = SeasonvarClient.updates(this).optJSONArray("items");
-                runOnUiThread(() -> {
-                    clear();
-                    label("Обновления сегодня", 20, 0xffffffff);
-                    if (items == null || items.length() == 0) {
-                        label("Пока пусто.", 15, 0xffcbd6ee);
-                        return;
-                    }
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject it = items.optJSONObject(i);
-                        if (it == null) continue;
-                        String url = it.optString("url", "");
-                        button(it.optString("title", url), () -> openSerial(url));
-                    }
-                    if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> { busy("Не удалось загрузить обновления."); toast("SeasonVar недоступен"); });
-            }
-        });
-    }
-
-    private void showSearchDialog() {
-        EditText input = new EditText(this);
-        input.setHint("Название сериала");
-        input.setSingleLine(true);
-        AlertDialog dialog = new AlertDialog.Builder(this)
-                .setTitle("Поиск сериала")
-                .setView(input)
-                .setPositiveButton("Найти", (d, w) -> runSearch(input.getText().toString().trim()))
-                .setNegativeButton("Отмена", null)
-                .create();
-        dialog.show();
-    }
-
-    private void runSearch(String q) {
-        if (q.isEmpty()) { toast("Введите название"); return; }
-        busy("Ищу «" + q + "»…");
-        io.execute(() -> {
-            try {
-                JSONArray items = SeasonvarClient.search(this, q).optJSONArray("items");
-                runOnUiThread(() -> {
-                    clear();
-                    label("Результаты: " + q, 20, 0xffffffff);
-                    if (items == null || items.length() == 0) {
-                        label("Ничего не нашлось.", 15, 0xffcbd6ee);
-                        return;
-                    }
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject it = items.optJSONObject(i);
-                        if (it == null) continue;
-                        String name = it.optString("title", "");
-                        String en = it.optString("title_en", "");
-                        if (!en.isEmpty() && !en.equals(name)) name += " / " + en;
-                        if (it.has("seasons") && !it.isNull("seasons"))
-                            name += "  ·  сезонов: " + it.optInt("seasons");
-                        String url = it.optString("url", "");
-                        button(name, () -> openSerial(url));
-                    }
-                    if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> { busy("Поиск не удался."); toast("SeasonVar недоступен"); });
-            }
-        });
-    }
-
-    // ------------------------------------------------------------ catalog
-    private void pickDialog(String title, String[] labels, Picker onPick) {
-        new AlertDialog.Builder(this)
-                .setTitle(title)
-                .setItems(labels, (d, w) -> onPick.pick(w))
-                .setNegativeButton("Отмена", null)
-                .show();
-    }
-
-    /** Genre list fallback: mirrors the site's genre select, used only
-     *  when the service's /api/filters cannot be reached. */
-    private JSONArray fallbackGenres() {
-        Object[][] g = {
-                {19, "Discovery&BBC"}, {1, "анимационные"}, {18, "аниме"},
-                {5, "боевики"}, {6, "детективы"}, {13, "документальные"},
-                {8, "драмы"}, {14, "исторические"}, {17, "комедия"},
-                {9, "криминальные"}, {4, "мелодрамы"}, {15, "мистические"},
-                {10, "отечественные"}, {11, "приключения"}, {20, "реалити-шоу"},
-                {12, "семейные"}, {21, "театр"}, {16, "триллеры"},
-                {7, "ужасы"}, {2, "фантастические"}, {3, "фэнтези"}};
-        JSONArray out = new JSONArray();
-        try {
-            for (Object[] row : g)
-                out.put(new JSONObject().put("id", row[0]).put("name", row[1]));
-        } catch (Exception ignored) { }
-        return out;
-    }
-
-    private void ensureFilters(Runnable ready) {
-        if (filtersCache != null) { ready.run(); return; }
-        io.execute(() -> {
-            JSONObject f = null;
-            try { f = SeasonvarClient.filters(this).optJSONObject("filters"); }
-            catch (Exception ignored) { }
-            final JSONObject ff = f;
-            runOnUiThread(() -> { filtersCache = ff; ready.run(); });
-        });
-    }
-
-    private void showCatalogFilters() {
-        inFilters = true;
-        inResults = false;
-        inCard = false;
-        clear();
-        label("Каталог — фильтры", 20, 0xffffffff);
-        button("Происхождение: " + originLabel(catOrigin), () ->
-                pickDialog("Происхождение",
-                        new String[]{"Все сериалы", "Российские", "Зарубежные"},
-                        i -> {
-                            catOrigin = new String[]{"all", "russian", "foreign"}[i];
-                            if ("russian".equals(catOrigin)) catCountry = null;
-                            showCatalogFilters();
-                        }));
-        button("Жанр: " + (catGenreName == null ? "Любой" : catGenreName), () ->
-                ensureFilters(() -> {
-                    JSONArray genres = filtersCache != null
-                            ? filtersCache.optJSONArray("genres") : null;
-                    if (genres == null) genres = fallbackGenres();
-                    String[] labels = new String[genres.length() + 1];
-                    labels[0] = "Любой жанр";
-                    for (int i = 0; i < genres.length(); i++)
-                        labels[i + 1] = genres.optJSONObject(i) == null ? ""
-                                : genres.optJSONObject(i).optString("name", "");
-                    final JSONArray fg = genres;
-                    pickDialog("Жанр", labels, i -> {
-                        if (i == 0) { catGenre = null; catGenreName = null; }
-                        else {
-                            JSONObject g = fg.optJSONObject(i - 1);
-                            catGenre = g == null ? null : g.optInt("id");
-                            catGenreName = g == null ? null : g.optString("name", null);
-                        }
-                        showCatalogFilters();
-                    });
-                }));
-        button("Год: " + (catYear == null ? "Любой" : String.valueOf(catYear)), () -> {
-            java.util.List<String> ys = new java.util.ArrayList<>();
-            ys.add("Любой год");
-            for (int y = 2027; y >= 1949; y--) ys.add(String.valueOf(y));
-            pickDialog("Год", ys.toArray(new String[0]), i -> {
-                catYear = i == 0 ? null : Integer.valueOf(ys.get(i));
-                showCatalogFilters();
-            });
-        });
-        if (!"russian".equals(catOrigin)) {
-            button("Страна: " + (catCountry == null ? "Любая" : catCountry), () ->
-                    ensureFilters(() -> {
-                        JSONArray countries = filtersCache != null
-                                ? filtersCache.optJSONArray("countries") : null;
-                        if (countries == null) {
-                            toast("Справочник стран недоступен");
-                            return;
-                        }
-                        String[] labels = new String[countries.length() + 1];
-                        labels[0] = "Любая страна";
-                        for (int i = 0; i < countries.length(); i++)
-                            labels[i + 1] = countries.optString(i, "");
-                        final JSONArray fc = countries;
-                        pickDialog("Страна", labels, i -> {
-                            catCountry = i == 0 ? null : fc.optString(i - 1, null);
-                            showCatalogFilters();
-                        });
-                    }));
-        }
-        button("Сортировка: " + sortLabel(catSort), () ->
-                pickDialog("Сортировка",
-                        new String[]{"По добавлению", "По популярности", "По Кинопоиску",
-                                "По IMDb", "По году", "По названию"},
-                        i -> {
-                            catSort = new String[]{"added", "popularity", "kinopoisk",
-                                    "imdb", "year", "title"}[i];
-                            showCatalogFilters();
-                        }));
-        button("Показать", () -> runCatalog(1));
-        if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
-    }
-
-    private String catalogSummary() {
-        StringBuilder s = new StringBuilder(originLabel(catOrigin));
-        if (catGenreName != null) s.append(" · ").append(catGenreName);
-        if (catYear != null) s.append(" · ").append(catYear);
-        if (catCountry != null) s.append(" · ").append(catCountry);
-        s.append(" · ").append(sortLabel(catSort));
-        return s.toString();
-    }
-
-    private void runCatalog(int page) {
-        busy("Загружаю каталог…");
-        final String origin = catOrigin, country = catCountry, sort = catSort;
-        final Integer genre = catGenre, year = catYear;
-        io.execute(() -> {
-            try {
-                JSONObject cat = SeasonvarClient.catalog(
-                        this, origin, country, genre, year, sort, page)
-                        .optJSONObject("catalog");
-                if (cat == null) throw new Exception("empty");
-                runOnUiThread(() -> showCatalogResults(cat));
-            } catch (Exception e) {
-                runOnUiThread(() -> { busy("Каталог не загрузился."); toast("SeasonVar недоступен"); });
-            }
-        });
-    }
-
-    private void showCatalogResults(JSONObject cat) {
-        inResults = true;
-        inFilters = false;
-        clear();
-        int total = cat.optInt("total", 0);
-        int page = cat.optInt("page", 1);
-        int pages = cat.optInt("pages", 1);
-        label("Каталог: " + catalogSummary(), 19, 0xffffffff);
-        label("Всего: " + total + " · страница " + page + " из " + pages, 14, 0xffcbd6ee);
-        JSONArray items = cat.optJSONArray("items");
-        Button firstItem = null;
-        if (items == null || items.length() == 0) {
-            label("По этим фильтрам ничего нет.", 15, 0xffcbd6ee);
+        if (stack.size() > 1) {
+            stack.pop();
+            showTop(true);
         } else {
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject it = items.optJSONObject(i);
-                if (it == null) continue;
-                String url = it.optString("url", "");
-                Button b = button(it.optString("title", url), () -> openSerial(url));
-                if (firstItem == null) firstItem = b;
-            }
+            super.onBackPressed(); // on home: exit the module (§3.1)
         }
-        if (page > 1) button("← Предыдущая страница", () -> runCatalog(page - 1));
-        if (page < pages) button("Следующая страница →", () -> runCatalog(page + 1));
-        button("Изменить фильтры", this::showCatalogFilters);
-        if (firstItem != null) firstItem.requestFocus();
-        else if (content.getChildCount() > 0) content.getChildAt(0).requestFocus();
-    }
-
-    private JSONArray mySeries() {
-        try { return new JSONArray(prefs.getString("my_series", "[]")); }
-        catch (Exception e) { return new JSONArray(); }
-    }
-
-    private void showMySeries() {
-        clear();
-        label("Мои сериалы", 20, 0xffffffff);
-        JSONArray mine = mySeries();
-        if (mine.length() == 0) {
-            label("Пока пусто. Откройте карточку сериала и нажмите «В мои сериалы».", 15, 0xffcbd6ee);
-            return;
-        }
-        for (int i = 0; i < mine.length(); i++) {
-            JSONObject it = mine.optJSONObject(i);
-            if (it == null) continue;
-            String url = it.optString("url", "");
-            button(it.optString("title", url), () -> openSerial(url));
-        }
-        if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
-    }
-
-    private void showAccountLists() {
-        busy("Загружаю списки аккаунта…");
-        io.execute(() -> {
-            try {
-                JSONObject resume = SeasonvarClient.resume(this).optJSONObject("resume");
-                JSONArray items = resume == null ? null : resume.optJSONArray("items");
-                runOnUiThread(() -> {
-                    clear();
-                    label("Списки аккаунта", 20, 0xffffffff);
-                    if (items == null || items.length() == 0) {
-                        label("Списки пусты или сайт не отдал их сервису.", 15, 0xffcbd6ee);
-                        return;
-                    }
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject it = items.optJSONObject(i);
-                        if (it == null) continue;
-                        String url = it.optString("url", "");
-                        button(it.optString("title", url), () -> openSerial(url));
-                    }
-                    if (content.getChildCount() > 1) content.getChildAt(1).requestFocus();
-                });
-            } catch (Exception e) {
-                runOnUiThread(() -> { busy("Списки недоступны (нужна сессия аккаунта на сервере)."); });
-            }
-        });
-    }
-
-    private void openSerial(String url) {
-        if (url == null || url.isEmpty()) { toast("Нет ссылки на сериал"); return; }
-        busy("Загружаю карточку…");
-        io.execute(() -> {
-            try {
-                JSONObject serial = SeasonvarClient.serial(this, url).optJSONObject("serial");
-                if (serial == null) throw new Exception("empty");
-                runOnUiThread(() -> showCard(url, serial));
-            } catch (Exception e) {
-                runOnUiThread(() -> { busy("Карточка не загрузилась."); toast("SeasonVar недоступен"); });
-            }
-        });
-    }
-
-    private void showCard(String url, JSONObject serial) {
-        inCard = true;
-        clear();
-        String title = serial.optString("title", url);
-        label(title, 21, 0xffffffff);
-        String poster = serial.optString("poster", "");
-        if (!poster.isEmpty()) {
-            ImageView img = new ImageView(this);
-            img.setAdjustViewBounds(true);
-            content.addView(img, new LinearLayout.LayoutParams(dp(150), dp(210)));
-            io.execute(() -> {
-                try {
-                    Request req = new Request.Builder().url(poster).build();
-                    try (Response resp = http.newCall(req).execute()) {
-                        InputStream in = resp.body() == null ? null : resp.body().byteStream();
-                        Bitmap bmp = in == null ? null : BitmapFactory.decodeStream(in);
-                        if (bmp != null) runOnUiThread(() -> img.setImageBitmap(bmp));
-                    }
-                } catch (Exception ignored) { }
-            });
-        }
-        boolean mine = false;
-        JSONArray arr = mySeries();
-        for (int i = 0; i < arr.length(); i++)
-            if (url.equals(arr.optJSONObject(i) == null ? "" : arr.optJSONObject(i).optString("url"))) mine = true;
-        final boolean isMine = mine;
-        button(isMine ? "Убрать из моих сериалов" : "В мои сериалы", () -> {
-            JSONArray next = new JSONArray();
-            try {
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject it = arr.optJSONObject(i);
-                    if (it != null && !url.equals(it.optString("url"))) next.put(it);
-                }
-                if (!isMine) next.put(new JSONObject().put("url", url).put("title", title));
-            } catch (Exception ignored) { }
-            prefs.edit().putString("my_series", next.toString()).apply();
-            showCard(url, serial);
-        });
-        JSONArray translations = serial.optJSONArray("translations");
-        if (translations == null || translations.length() == 0) {
-            label("Серии не нашлись.", 15, 0xffcbd6ee);
-            return;
-        }
-        for (int t = 0; t < translations.length(); t++) {
-            JSONObject tr = translations.optJSONObject(t);
-            if (tr == null) continue;
-            String trLabel = tr.optString("label", "");
-            if (trLabel.isEmpty()) trLabel = "Озвучка " + (t + 1);
-            label(trLabel, 18, 0xff97e8ff);
-            JSONArray episodes = tr.optJSONArray("episodes");
-            if (episodes == null) continue;
-            for (int e = 0; e < episodes.length(); e++) {
-                JSONObject ep = episodes.optJSONObject(e);
-                if (ep == null) continue;
-                // Episode title verbatim: it carries the site's own
-                // per-episode quality label ("1 серия SD/FullHD …").
-                String epTitle = ep.optString("title", "Серия " + (e + 1));
-                final int idx = e;
-                button(epTitle, () -> playEpisode(url, title, tr, idx, ep));
-            }
-        }
-    }
-
-    private void playEpisode(String url, String serialTitle, JSONObject tr, int idx, JSONObject ep) {
-        String file = ep.optString("file", "");
-        if (file.isEmpty()) { toast("Ссылка на серию не разрешилась"); return; }
-        if (!MediaModule.canPlay(this)) {
-            toast("Включите модуль «Плеер» в списке модулей");
-            return;
-        }
-        SeasonvarModule.saveResume(prefs, url, serialTitle,
-                ep.optString("title", ""), idx + 1, tr.optString("key", "0"));
-        startActivity(new Intent(this, PlayerActivity.class)
-                .putExtra("url", file).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
     }
 
     @Override protected void onDestroy() {
         io.shutdownNow();
         super.onDestroy();
+    }
+
+    // ------------------------------------------------------------- ScreenHost
+    @Override public Context ctx() { return this; }
+
+    @Override public ExecutorService io() { return io; }
+
+    @Override public void post(Runnable r) { runOnUiThread(r); }
+
+    @Override public void openSerial(String url) {
+        if (url == null || url.isEmpty()) { toast("Нет ссылки на сериал"); return; }
+        push(Kind.CARD, new CardScreen(this, this, url));
+    }
+
+    @Override public void goHome() {
+        if (!popTo(Kind.HOME))
+            push(Kind.HOME, new HomeScreen(this, this));
+    }
+
+    @Override public void goCatalog() {
+        if (!popTo(Kind.CATALOG))
+            push(Kind.CATALOG, new CatalogScreen(this, this));
+    }
+
+    @Override public void goSearch() {
+        if (!popTo(Kind.SEARCH))
+            push(Kind.SEARCH, new SearchScreen(this, this));
+    }
+
+    @Override public void goMySeries() {
+        if (!popTo(Kind.MY_SERIES))
+            push(Kind.MY_SERIES, new MySeriesScreen(this, this));
+    }
+
+    @Override public void toast(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
+    }
+
+    /** «Гость» / «Аккаунт» / «Premium до …» — exactly the session (and,
+     *  when present, premium_until) values of the service status. */
+    @Override public String sessionLabel() {
+        if ("premium".equals(session))
+            return premiumUntil == null || premiumUntil.isEmpty()
+                    ? "Premium" : "Premium до " + premiumUntil;
+        if ("account".equals(session)) return "Аккаунт";
+        return "Гость";
+    }
+
+    @Override public void refreshSession(Runnable done) {
+        io.execute(() -> {
+            String s = session;
+            String until = premiumUntil;
+            try {
+                JSONObject status = SeasonvarClient.status(this);
+                s = status.optString("session", "guest");
+                until = status.has("premium_until") && !status.isNull("premium_until")
+                        ? status.optString("premium_until", "") : null;
+                if (until != null && until.isEmpty()) until = null;
+            } catch (Exception ignored) {
+                // Keep the last known session; screens show their own
+                // offline state, the header never invents one.
+            }
+            final String fs = s;
+            final String funtil = until;
+            runOnUiThread(() -> {
+                session = fs;
+                premiumUntil = funtil;
+                sessionView.setText(sessionLabel());
+                if (done != null) done.run();
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ navigation
+    /** Cover the current screen with a new one, remembering its focus. */
+    private void push(Kind kind, View screen) {
+        Entry top = stack.peek();
+        if (top != null) top.lastFocus = getCurrentFocus();
+        stack.push(new Entry(kind, screen));
+        showTop(false);
+    }
+
+    /** Unwind to an already-stacked screen of this kind, if there is one. */
+    private boolean popTo(Kind kind) {
+        boolean found = false;
+        for (Entry e : stack)
+            if (e.kind == kind) { found = true; break; }
+        if (!found) return false;
+        while (stack.peek() != null && stack.peek().kind != kind) stack.pop();
+        showTop(true);
+        return true;
+    }
+
+    private void showTop(boolean returning) {
+        Entry top = stack.peek();
+        if (top == null) return;
+        container.removeAllViews();
+        container.addView(top.screen, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        if (returning) restoreFocus(top);
+        else top.screen.post(() -> focusEntry(top.screen));
+    }
+
+    /** Back-return focus (§1.4): the same view that held focus when the
+     *  screen was left. «Мои сериалы» and search first re-read their
+     *  local data — their refresh() restores the remembered tile
+     *  itself; home, catalog and card come back untouched, so their
+     *  focus position and scroll survive as they were. */
+    private void restoreFocus(Entry entry) {
+        View screen = entry.screen;
+        if (screen instanceof MySeriesScreen) {
+            ((MySeriesScreen) screen).refresh();
+            return;
+        }
+        if (screen instanceof SearchScreen) {
+            ((SearchScreen) screen).refresh();
+            return;
+        }
+        final View last = entry.lastFocus;
+        screen.post(() -> {
+            if (last == null || !last.requestFocus()) focusEntry(screen);
+        });
+    }
+
+    /** Deterministic entry focus, per screen (§1.4). */
+    private void focusEntry(View screen) {
+        if (screen instanceof HomeScreen) ((HomeScreen) screen).focusEntry();
+        else if (screen instanceof CatalogScreen) ((CatalogScreen) screen).focusEntry();
+        else if (screen instanceof SearchScreen) ((SearchScreen) screen).focusEntry();
+        else if (screen instanceof MySeriesScreen) ((MySeriesScreen) screen).focusEntry();
+        else if (screen instanceof CardScreen) ((CardScreen) screen).focusEntry();
     }
 }

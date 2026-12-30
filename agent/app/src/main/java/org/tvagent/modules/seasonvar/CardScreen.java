@@ -1,0 +1,752 @@
+package org.tvagent.modules.seasonvar;
+
+import android.content.Context;
+import android.content.Intent;
+import android.text.TextUtils;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.GridLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.tvagent.PlayerActivity;
+import org.tvagent.modules.media.MediaModule;
+
+import java.net.URLEncoder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/** Serial details (DESIGN-NEW.md §3.4): big poster and the action
+ *  buttons on the left; on the right the RU title (34sp), the original
+ *  title, the meta line, rating chips and the description — each drawn
+ *  only when the field is really present (§2.2) — then translation
+ *  chips and the episode grid of the chosen translation.
+ *
+ *  Data comes from SeasonvarClient.card(url, pageId); when the card
+ *  endpoint is unavailable or errors, the screen falls back to
+ *  SeasonvarClient.serial(url) and simply shows its poorer field set.
+ *  Playback is the current client's playEpisode mechanics, unchanged:
+ *  the file is resolved fresh at press time through the relay «play»
+ *  door (the card's own episode file is the fallback, exactly what
+ *  playEpisode used), the player-module gate is MediaModule.canPlay,
+ *  progress is recorded in LocalStore (which also writes the legacy
+ *  last_* resume keys SeasonvarModule.saveResume maintained), and the
+ *  video itself starts as PlayerActivity with a "url" extra. */
+public class CardScreen extends LinearLayout {
+
+    private static final int EPISODE_COLUMNS = 3;    // §3.4
+    private static final int EPISODE_W_DP = 150;     // §3.4
+    private static final int EPISODE_H_DP = 52;      // §3.4
+    private static final int ACTION_H_DP = 44;       // §3.4
+    private static final int CHIP_H_DP = 36;         // §3.4
+    private static final Pattern PAGE_ID =
+            Pattern.compile("/serial-(\\d+)-");
+
+    private final ScreenHost host;
+    private final String url;
+    private final int pageIdHint;
+
+    private final TextView status;
+    private final TextView retryButton;
+    private final LinearLayout content;
+    private final ImageView posterView;
+    private final TextView watchButton;
+    private final TextView favoriteButton;
+    private final ScrollView rightScroll;
+    private final TextView titleView;
+    private final TextView originalView;
+    private final TextView metaView;
+    private final LinearLayout ratingsRow;
+    private final TextView descriptionView;
+    private final LinearLayout translationsRow;
+    private final TextView episodesHeading;
+    private final GridLayout episodesGrid;
+    private final TextView noTranslations;
+
+    private JSONObject card;
+    private String serialTitle = "";
+    private String posterUrl;
+    private int pageId;
+    private int translationIndex = -1;
+    private final List<TextView> translationChips = new ArrayList<>();
+    private int generation = 0;
+
+    public CardScreen(Context ctx, ScreenHost host, String url) {
+        this(ctx, host, url, pageIdFromUrl(url));
+    }
+
+    public CardScreen(Context ctx, ScreenHost host, String url, int pageId) {
+        super(ctx);
+        this.host = host;
+        this.url = url == null ? "" : url;
+        this.pageIdHint = pageId > 0 ? pageId : pageIdFromUrl(this.url);
+        setOrientation(VERTICAL);
+        setBackground(Theme.backgroundGradient());
+        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
+                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
+        setClipChildren(false);
+        setClipToPadding(false);
+
+        // ---- loading / error state, replaced by content once data lands
+        status = new TextView(ctx);
+        Theme.applyMeta(status);
+        status.setFocusable(false);
+        addView(status);
+        retryButton = actionButton("Повторить", v -> load());
+        retryButton.setVisibility(GONE);
+        LayoutParams retryLp = new LayoutParams(Theme.dp(ctx, 180), Theme.dp(ctx, ACTION_H_DP));
+        retryLp.topMargin = Theme.dp(ctx, 14);
+        addView(retryButton, retryLp);
+
+        content = new LinearLayout(ctx);
+        content.setOrientation(HORIZONTAL);
+        content.setClipChildren(false);
+        content.setClipToPadding(false);
+        content.setVisibility(GONE);
+        addView(content, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- left zone: poster 200x300, actions under it (§3.4)
+        LinearLayout left = new LinearLayout(ctx);
+        left.setOrientation(VERTICAL);
+        posterView = new ImageView(ctx);
+        posterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        posterView.setBackground(Theme.cardBackground(ctx));
+        posterView.setFocusable(false);
+        left.addView(posterView, new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP),
+                Theme.dp(ctx, Theme.POSTER_DETAIL_H_DP)));
+        watchButton = actionButton("▶ Смотреть", v -> watch());
+        LayoutParams watchLp = new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
+        watchLp.topMargin = Theme.dp(ctx, 16);
+        left.addView(watchButton, watchLp);
+        favoriteButton = actionButton("В мои сериалы", v -> toggleFavorite());
+        LayoutParams favLp = new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
+        favLp.topMargin = Theme.dp(ctx, 10);
+        left.addView(favoriteButton, favLp);
+        content.addView(left, new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), LayoutParams.WRAP_CONTENT));
+
+        // ---- right zone: scrollable, fields only when present (§3.4)
+        rightScroll = new ScrollView(ctx);
+        rightScroll.setVerticalScrollBarEnabled(false);
+        rightScroll.setClipChildren(false);
+        rightScroll.setClipToPadding(false);
+        rightScroll.setFocusable(false);
+        LinearLayout right = new LinearLayout(ctx);
+        right.setOrientation(VERTICAL);
+        right.setClipChildren(false);
+        right.setClipToPadding(false);
+        rightScroll.addView(right, new ScrollView.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
+        LayoutParams rightLp = new LayoutParams(0, LayoutParams.MATCH_PARENT, 1f);
+        rightLp.leftMargin = Theme.dp(ctx, 32);
+        content.addView(rightScroll, rightLp);
+
+        titleView = new TextView(ctx);
+        Theme.applyDetailTitle(titleView);   // 34sp, up to 2 lines
+        titleView.setFocusable(false);
+        right.addView(titleView, rightRowLp(ctx, 0));
+
+        originalView = new TextView(ctx);
+        Theme.applyOriginalTitle(originalView);
+        originalView.setFocusable(false);
+        right.addView(originalView, rightRowLp(ctx, 6));
+
+        metaView = new TextView(ctx);
+        Theme.applyMeta(metaView);
+        metaView.setFocusable(false);
+        right.addView(metaView, rightRowLp(ctx, 8));
+
+        ratingsRow = new LinearLayout(ctx);
+        ratingsRow.setOrientation(HORIZONTAL);
+        ratingsRow.setFocusable(false);
+        right.addView(ratingsRow, rightRowLp(ctx, 10));
+
+        descriptionView = new TextView(ctx);
+        Theme.applyBody(descriptionView);
+        descriptionView.setFocusable(false);
+        right.addView(descriptionView, rightRowLp(ctx, 12));
+
+        HorizontalScrollView chipsScroll = new HorizontalScrollView(ctx);
+        chipsScroll.setHorizontalScrollBarEnabled(false);
+        chipsScroll.setFocusable(false);
+        translationsRow = new LinearLayout(ctx);
+        translationsRow.setOrientation(HORIZONTAL);
+        chipsScroll.addView(translationsRow, new HorizontalScrollView.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
+        right.addView(chipsScroll, rightRowLp(ctx, 18));
+
+        episodesHeading = new TextView(ctx);
+        Theme.applyShelfTitle(episodesHeading);
+        episodesHeading.setFocusable(false);
+        right.addView(episodesHeading, rightRowLp(ctx, 16));
+
+        episodesGrid = new GridLayout(ctx);
+        episodesGrid.setColumnCount(EPISODE_COLUMNS);
+        episodesGrid.setClipChildren(false);
+        episodesGrid.setClipToPadding(false);
+        right.addView(episodesGrid, rightRowLp(ctx, 10));
+
+        noTranslations = new TextView(ctx);
+        noTranslations.setText("Озвучек не найдено — сайт не отдал серии");
+        Theme.applyMeta(noTranslations);
+        noTranslations.setFocusable(false);
+        noTranslations.setVisibility(GONE);
+        right.addView(noTranslations, rightRowLp(ctx, 18));
+
+        load();
+    }
+
+    /** Convenience factories with the same result as the constructors. */
+    public static View build(ScreenHost host, String url) {
+        return new CardScreen(host.ctx(), host, url);
+    }
+
+    public static View build(ScreenHost host, String url, int pageId) {
+        return new CardScreen(host.ctx(), host, url, pageId);
+    }
+
+    /** Reload the card (screen re-entry after playback/favorite changes). */
+    public void refresh() {
+        load();
+    }
+
+    /** Entry focus (§3.4): «Продолжить»/«Смотреть», else the favorite
+     *  button, else «Повторить» of the error state. */
+    public boolean focusEntry() {
+        if (content.getVisibility() == VISIBLE) {
+            View target = watchButton.getVisibility() == VISIBLE
+                    ? watchButton : favoriteButton;
+            target.post(target::requestFocus);
+            return true;
+        }
+        if (retryButton.getVisibility() == VISIBLE) {
+            retryButton.post(retryButton::requestFocus);
+            return true;
+        }
+        return false;
+    }
+
+    private static int pageIdFromUrl(String serialUrl) {
+        if (serialUrl == null) return 0;
+        Matcher m = PAGE_ID.matcher(serialUrl);
+        if (!m.find()) return 0;
+        try {
+            return Integer.parseInt(m.group(1));
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    // ------------------------------------------------------------------- data
+    private void load() {
+        if (url.isEmpty()) {
+            showError("Нет ссылки на сериал");
+            return;
+        }
+        content.setVisibility(GONE);
+        retryButton.setVisibility(GONE);
+        status.setText("Загружаю карточку…");
+        status.setVisibility(VISIBLE);
+        final int gen = ++generation;
+        host.io().execute(() -> {
+            JSONObject data = fetchCard();
+            host.post(() -> {
+                if (gen != generation) return; // a newer load won
+                if (data == null) {
+                    showError("Карточка не загрузилась.");
+                    host.toast("SeasonVar недоступен");
+                    return;
+                }
+                render(data);
+            });
+        });
+    }
+
+    /** card() first; any failure or an unusable payload falls back to
+     *  serial() — the screen then simply lacks the meta fields (§3.4). */
+    private JSONObject fetchCard() {
+        try {
+            JSONObject resp = SeasonvarClient.card(getContext(), url, pageIdHint);
+            JSONObject data = resp.optJSONObject("card");
+            if (data == null && usable(resp)) data = resp;
+            if (usable(data)) return data;
+        } catch (Exception ignored) {
+            // card endpoint unavailable: the serial() fallback below.
+        }
+        try {
+            JSONObject resp = SeasonvarClient.serial(getContext(), url);
+            JSONObject data = resp.optJSONObject("serial");
+            if (data == null && usable(resp)) data = resp;
+            if (usable(data)) return data;
+        } catch (Exception ignored) {
+            // Both doors failed: the caller shows the error state.
+        }
+        return null;
+    }
+
+    /** A card without a title is not rendered at all (§2.2). */
+    private static boolean usable(JSONObject data) {
+        return data != null && !data.optString("title", "").isEmpty();
+    }
+
+    private void showError(String text) {
+        content.setVisibility(GONE);
+        status.setText(text);
+        status.setVisibility(VISIBLE);
+        retryButton.setVisibility(VISIBLE);
+        retryButton.post(retryButton::requestFocus);
+    }
+
+    // ----------------------------------------------------------------- render
+    private void render(JSONObject data) {
+        card = data;
+        serialTitle = data.optString("title", url);
+        posterUrl = emptyToNull(data.optString("poster", ""));
+        pageId = data.optInt("page_id", 0);
+        if (pageId <= 0) pageId = pageIdHint;
+
+        PosterLoader.get(getContext()).load(posterView, posterUrl, pageId,
+                Theme.dp(getContext(), Theme.POSTER_DETAIL_W_DP),
+                Theme.dp(getContext(), Theme.POSTER_DETAIL_H_DP));
+
+        titleView.setText(serialTitle);
+        String original = data.optString("title_en", "").trim();
+        originalView.setText(original);
+        originalView.setVisibility(original.isEmpty() ? GONE : VISIBLE);
+
+        String metaLine = buildMetaLine(data);
+        metaView.setText(metaLine);
+        metaView.setVisibility(metaLine.isEmpty() ? GONE : VISIBLE);
+
+        buildRatings(data);
+
+        String description = data.optString("description", "").trim();
+        descriptionView.setText(description);
+        descriptionView.setVisibility(description.isEmpty() ? GONE : VISIBLE);
+
+        favoriteButton.setText(LocalStore.isFavorite(getContext(), url)
+                ? "Убрать из моих сериалов" : "В мои сериалы");
+
+        buildTranslations();
+        status.setVisibility(GONE);
+        retryButton.setVisibility(GONE);
+        content.setVisibility(VISIBLE);
+        post(this::focusEntry);
+    }
+
+    /** Meta line "год · страна · жанры" from present fields only — no
+     *  empty separators, no row at all when nothing came (§3.4, §2.2). */
+    private static String buildMetaLine(JSONObject d) {
+        StringBuilder sb = new StringBuilder();
+        appendPart(sb, yearString(d));
+        appendPart(sb, d.optString("country", "").trim());
+        appendPart(sb, genresString(d.opt("genres")));
+        return sb.toString();
+    }
+
+    private static void appendPart(StringBuilder sb, String part) {
+        if (part == null || part.isEmpty()) return;
+        if (sb.length() > 0) sb.append(" · ");
+        sb.append(part);
+    }
+
+    private static String yearString(JSONObject d) {
+        Object y = d.opt("year");
+        if (y == null || y == JSONObject.NULL) return "";
+        if (y instanceof Number) {
+            int v = ((Number) y).intValue();
+            return v > 0 ? String.valueOf(v) : "";
+        }
+        return y.toString().trim();
+    }
+
+    private static String genresString(Object genres) {
+        if (genres == null || genres == JSONObject.NULL) return "";
+        if (genres instanceof JSONArray) {
+            JSONArray a = (JSONArray) genres;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < a.length(); i++) {
+                String g = a.optString(i, "").trim();
+                if (g.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(", ");
+                sb.append(g);
+            }
+            return sb.toString();
+        }
+        return genres.toString().trim();
+    }
+
+    /** Rating chips: each only when its field came (§2.2); a votes count
+     *  rides next to its digit only when present with the rating. */
+    private void buildRatings(JSONObject data) {
+        ratingsRow.removeAllViews();
+        addRating(data, true, "kinopoisk", "kinopoisk_votes");
+        addRating(data, false, "imdb", "imdb_votes");
+        ratingsRow.setVisibility(ratingsRow.getChildCount() > 0 ? VISIBLE : GONE);
+    }
+
+    private void addRating(JSONObject data, boolean kinopoisk,
+                           String ratingKey, String votesKey) {
+        Context ctx = getContext();
+        TextView chip = Theme.ratingChip(ctx, kinopoisk, rawValue(data, ratingKey));
+        if (chip == null) return; // no field, no chip
+        chip.setFocusable(false);
+        if (ratingsRow.getChildCount() > 0) {
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = Theme.dp(ctx, 10);
+            ratingsRow.addView(chip, lp);
+        } else {
+            ratingsRow.addView(chip);
+        }
+        String votes = rawValue(data, votesKey);
+        if (!votes.isEmpty()) {
+            TextView v = new TextView(ctx);
+            v.setText(votes);
+            Theme.applyVotes(v);
+            v.setFocusable(false);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = Theme.dp(ctx, 6);
+            ratingsRow.addView(v, lp);
+        }
+    }
+
+    /** Raw JSON value as the string Theme.formatRating expects. */
+    private static String rawValue(JSONObject d, String key) {
+        Object v = d.opt(key);
+        if (v == null || v == JSONObject.NULL) return "";
+        return v.toString().trim();
+    }
+
+    // ----------------------------------------------------- translations/episodes
+    private JSONArray translations() {
+        return card == null ? null : card.optJSONArray("translations");
+    }
+
+    private JSONObject translationAt(int index) {
+        JSONArray trs = translations();
+        return trs == null || index < 0 || index >= trs.length()
+                ? null : trs.optJSONObject(index);
+    }
+
+    private JSONObject selectedTranslation() {
+        return translationAt(translationIndex);
+    }
+
+    /** Chips from translations[]; the initially chosen one is the stored
+     *  per-serial preference, else the progress record's translation,
+     *  else the first. A null label shows as «Озвучка N» (§2.2). */
+    private void buildTranslations() {
+        translationsRow.removeAllViews();
+        translationChips.clear();
+        JSONArray trs = translations();
+        Context ctx = getContext();
+        if (trs == null || trs.length() == 0) {
+            translationIndex = -1;
+            watchButton.setVisibility(GONE); // nothing to play: not drawn (§3.4)
+            episodesHeading.setVisibility(GONE);
+            episodesGrid.removeAllViews();
+            episodesGrid.setVisibility(GONE);
+            noTranslations.setVisibility(VISIBLE);
+            return;
+        }
+        noTranslations.setVisibility(GONE);
+        translationIndex = 0;
+        String preferred = LocalStore.getPreferredTranslation(ctx, url);
+        JSONObject progress = LocalStore.getProgress(ctx, url);
+        if (preferred == null && progress != null)
+            preferred = progress.optString("translation", "");
+        for (int t = 0; t < trs.length(); t++) {
+            JSONObject tr = trs.optJSONObject(t);
+            if (tr != null && preferred != null
+                    && preferred.equals(tr.optString("key", "")))
+                translationIndex = t;
+        }
+        for (int t = 0; t < trs.length(); t++) {
+            JSONObject tr = trs.optJSONObject(t);
+            if (tr == null) continue;
+            String label = tr.optString("label", "").trim();
+            if (label.isEmpty()) label = "Озвучка " + (t + 1);
+            final int index = t;
+            TextView chip = new TextView(ctx);
+            chip.setText(label);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setEllipsize(TextUtils.TruncateAt.END);
+            chip.setFocusable(true);
+            chip.setFocusableInTouchMode(false);
+            chip.setClickable(true);
+            chip.setOnClickListener(v -> selectTranslation(index));
+            chip.setOnFocusChangeListener((v, hasFocus) -> styleChip(chip, index, hasFocus));
+            chip.setTag(index);
+            translationChips.add(chip);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, Theme.dp(ctx, CHIP_H_DP));
+            if (translationsRow.getChildCount() > 0)
+                lp.leftMargin = Theme.dp(ctx, 10);
+            translationsRow.addView(chip, lp);
+        }
+        refreshChips();
+        buildEpisodes();
+        updateWatchLabel();
+    }
+
+    private void selectTranslation(int index) {
+        JSONObject tr = translationAt(index);
+        if (tr == null) return;
+        translationIndex = index;
+        LocalStore.setPreferredTranslation(getContext(), url, tr.optString("key", "0"));
+        refreshChips();
+        buildEpisodes();
+        updateWatchLabel();
+    }
+
+    private void refreshChips() {
+        for (TextView chip : translationChips) {
+            Object tag = chip.getTag();
+            styleChip(chip, tag instanceof Integer ? (Integer) tag : -1, chip.hasFocus());
+        }
+    }
+
+    /** Selected chip is amber (§3.4); a focused unselected chip gets the
+     *  amber frame so focus stays visible without stealing the fill. */
+    private void styleChip(TextView chip, int index, boolean focused) {
+        Context ctx = getContext();
+        boolean active = index == translationIndex;
+        Theme.applyChipText(chip, active);
+        chip.setBackground(focused && !active
+                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
+                : Theme.chipBackground(ctx, active));
+        if (focused && !active) chip.setTextColor(Theme.TEXT);
+        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
+                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+    }
+
+    /** Episode tiles of the selected translation: the site's verbatim
+     *  playlist titles, a ✓ on episodes started before (§3.4). */
+    private void buildEpisodes() {
+        episodesGrid.removeAllViews();
+        JSONObject tr = selectedTranslation();
+        JSONArray episodes = tr == null ? null : tr.optJSONArray("episodes");
+        Context ctx = getContext();
+        if (episodes == null || episodes.length() == 0) {
+            episodesHeading.setVisibility(GONE);
+            episodesGrid.setVisibility(GONE);
+            watchButton.setVisibility(GONE);
+            return;
+        }
+        episodesGrid.setVisibility(VISIBLE);
+        episodesHeading.setText(episodes.length() + " " + episodesWord(episodes.length()));
+        episodesHeading.setVisibility(VISIBLE);
+        JSONObject progress = LocalStore.getProgress(ctx, url);
+        int watchedUpTo = 0;
+        if (progress != null
+                && tr.optString("key", "0").equals(progress.optString("translation", "")))
+            watchedUpTo = progress.optInt("episode", 0);
+        for (int e = 0; e < episodes.length(); e++) {
+            JSONObject ep = episodes.optJSONObject(e);
+            if (ep == null) continue;
+            String epTitle = ep.optString("title", "Серия " + (e + 1));
+            if (e + 1 <= watchedUpTo) epTitle = "✓ " + epTitle;
+            final int index = e;
+            final JSONObject episode = ep;
+            TextView tile = new TextView(ctx);
+            tile.setText(epTitle);
+            Theme.style(tile, Theme.SP_META, Theme.TEXT, false);
+            tile.setGravity(Gravity.CENTER);
+            tile.setMaxLines(2);
+            tile.setEllipsize(TextUtils.TruncateAt.END);
+            tile.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                    Theme.BORDER, Theme.BORDER_DP));
+            tile.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 6),
+                    Theme.dp(ctx, 10), Theme.dp(ctx, 6));
+            tile.setFocusable(true);
+            tile.setFocusableInTouchMode(false);
+            tile.setClickable(true);
+            tile.setOnFocusChangeListener((v, hasFocus) -> {
+                tile.setBackground(hasFocus
+                        ? Theme.accentBackground(ctx)
+                        : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                                Theme.BORDER, Theme.BORDER_DP));
+                tile.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
+                if (hasFocus) scrollToChild(tile);
+            });
+            tile.setOnClickListener(v -> playEpisode(tr, index, episode, tile));
+            GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
+                    GridLayout.spec(e / EPISODE_COLUMNS),
+                    GridLayout.spec(e % EPISODE_COLUMNS));
+            lp.width = Theme.dp(ctx, EPISODE_W_DP);
+            lp.height = Theme.dp(ctx, EPISODE_H_DP);
+            if (e % EPISODE_COLUMNS > 0) lp.leftMargin = Theme.dp(ctx, 12);
+            if (e >= EPISODE_COLUMNS) lp.topMargin = Theme.dp(ctx, 12);
+            episodesGrid.addView(tile, lp);
+        }
+    }
+
+    /** Keep the focused episode inside the right zone's viewport. */
+    private void scrollToChild(View child) {
+        rightScroll.post(() -> {
+            int y = 0;
+            View v = child;
+            while (v != null && v != rightScroll) {
+                y += v.getTop();
+                v = v.getParent() instanceof View ? (View) v.getParent() : null;
+            }
+            rightScroll.smoothScrollTo(0,
+                    Math.max(0, y - Theme.dp(getContext(), 40)));
+        });
+    }
+
+    static String episodesWord(int n) {
+        int mod100 = n % 100, mod10 = n % 10;
+        if (mod100 >= 11 && mod100 <= 14) return "серий";
+        if (mod10 == 1) return "серия";
+        if (mod10 >= 2 && mod10 <= 4) return "серии";
+        return "серий";
+    }
+
+    // ----------------------------------------------------------------- actions
+    /** Episode the «Смотреть» button plays: the progress record's episode
+     *  when it belongs to the selected translation, else the first. */
+    private int continueEpisode(JSONObject tr) {
+        if (tr == null) return -1;
+        JSONArray episodes = tr.optJSONArray("episodes");
+        if (episodes == null || episodes.length() == 0) return -1;
+        JSONObject progress = LocalStore.getProgress(getContext(), url);
+        if (progress != null
+                && tr.optString("key", "0").equals(progress.optString("translation", ""))) {
+            int ep = progress.optInt("episode", 0);
+            if (ep >= 1 && ep <= episodes.length()) return ep - 1;
+        }
+        return -1; // no progress for this translation: start at episode 1
+    }
+
+    private void updateWatchLabel() {
+        JSONObject tr = selectedTranslation();
+        if (tr == null) return;
+        int cont = continueEpisode(tr);
+        watchButton.setText(cont >= 0
+                ? "▶ Продолжить: " + (cont + 1) + " серия"
+                : "▶ Смотреть");
+        if (episodesGrid.getVisibility() == VISIBLE)
+            watchButton.setVisibility(VISIBLE);
+    }
+
+    private void watch() {
+        JSONObject tr = selectedTranslation();
+        if (tr == null) return;
+        JSONArray episodes = tr.optJSONArray("episodes");
+        if (episodes == null || episodes.length() == 0) return;
+        int index = continueEpisode(tr);
+        if (index < 0) index = 0; // first episode of the selected translation
+        JSONObject ep = episodes.optJSONObject(index);
+        if (ep != null) playEpisode(tr, index, ep, watchButton);
+    }
+
+    private void toggleFavorite() {
+        boolean now = LocalStore.toggleFavorite(getContext(), url, serialTitle,
+                posterUrl, pageId);
+        favoriteButton.setText(now ? "Убрать из моих сериалов" : "В мои сериалы");
+    }
+
+    /** The current client's playEpisode (SeasonvarActivity), mechanics
+     *  unchanged: MediaModule.canPlay gate with the same honest toast,
+     *  progress written before the start, PlayerActivity launched with
+     *  a "url" extra. The file is resolved FRESH at press time through
+     *  the relay «play» door (secureMark rotates per visit, §2.3); if
+     *  that resolve fails, the card's own episode file is used — exactly
+     *  what the old playEpisode played from the freshly fetched card.
+     *  While resolving, the pressed button shows "…" (§3.4). */
+    private void playEpisode(JSONObject tr, int index, JSONObject ep, TextView source) {
+        if (!MediaModule.canPlay(getContext())) {
+            host.toast("Включите модуль «Плеер» в списке модулей");
+            return;
+        }
+        final String translationKey = tr.optString("key", "0");
+        final String episodeTitle = ep.optString("title", "");
+        JSONArray all = tr.optJSONArray("episodes");
+        final int episodesTotal = all == null ? 0 : all.length();
+        final String restoreText = source.getText().toString();
+        source.setEnabled(false);
+        source.setText("…");
+        host.io().execute(() -> {
+            String file = "";
+            try {
+                JSONObject resp = SeasonvarClient.get(getContext(), "play",
+                        "?url=" + URLEncoder.encode(url, "UTF-8")
+                                + "&translation=" + URLEncoder.encode(translationKey, "UTF-8")
+                                + "&episode=" + (index + 1));
+                JSONObject play = resp.optJSONObject("play");
+                if (play != null) file = play.optString("file", "");
+                if (file.isEmpty()) file = resp.optString("file", "");
+            } catch (Exception ignored) {
+                // No fresh resolve: fall through to the card's own file.
+            }
+            if (file.isEmpty()) file = ep.optString("file", "");
+            final String resolved = file;
+            host.post(() -> {
+                source.setEnabled(true);
+                source.setText(restoreText);
+                if (resolved.isEmpty()) {
+                    host.toast("Ссылка на серию не разрешилась");
+                    return;
+                }
+                LocalStore.saveProgress(getContext(), url, serialTitle, pageId, posterUrl,
+                        translationKey, index + 1, episodeTitle, episodesTotal, -1);
+                LocalStore.setPreferredTranslation(getContext(), url, translationKey);
+                buildEpisodes(); // the started episode earns its ✓
+                getContext().startActivity(new Intent(getContext(), PlayerActivity.class)
+                        .putExtra("url", resolved).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            });
+        });
+    }
+
+    // ------------------------------------------------------------------ pieces
+    /** Action button: raised idle, amber with dark text in focus (§1.4). */
+    private TextView actionButton(String label, OnClickListener action) {
+        Context ctx = getContext();
+        TextView button = new TextView(ctx);
+        button.setText(label);
+        Theme.style(button, Theme.SP_BODY, Theme.TEXT, false);
+        button.setGravity(Gravity.CENTER);
+        button.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                Theme.BORDER, Theme.BORDER_DP));
+        button.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8),
+                Theme.dp(ctx, 12), Theme.dp(ctx, 8));
+        button.setFocusable(true);
+        button.setFocusableInTouchMode(false);
+        button.setClickable(true);
+        button.setOnFocusChangeListener((v, hasFocus) -> {
+            button.setBackground(hasFocus
+                    ? Theme.accentBackground(ctx)
+                    : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
+                            Theme.BORDER, Theme.BORDER_DP));
+            button.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
+        });
+        button.setOnClickListener(action);
+        return button;
+    }
+
+    private LayoutParams rightRowLp(Context ctx, int topMarginDp) {
+        LayoutParams lp = new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        lp.topMargin = Theme.dp(ctx, topMarginDp);
+        return lp;
+    }
+
+    private static String emptyToNull(String s) {
+        return s == null || s.isEmpty() ? null : s;
+    }
+}
+

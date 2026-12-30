@@ -1,0 +1,349 @@
+package org.tvagent.modules.seasonvar;
+
+import android.content.Context;
+import android.util.AttributeSet;
+import android.view.KeyEvent;
+import android.view.View;
+import android.widget.GridLayout;
+import android.widget.ScrollView;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.List;
+
+/** Grid (and, with columns == item count, shelf row) of TileViews with
+ *  deterministic DPAD focus (DESIGN-NEW.md §1.4, §3.2, §5.2).
+ *
+ *  Focus never wraps: at an edge DPAD does nothing, except DPAD_LEFT in
+ *  the first column, which offers the exit to OnExitLeftListener (the
+ *  catalog moves focus to the filter panel there). Movement inside the
+ *  grid is computed here, not left to Android focus search, so focus
+ *  can never escape sideways into an unrelated widget.
+ *
+ *  The grid remembers the focused index for the life of the screen:
+ *  restoreFocus() after returning from details lands on the same tile
+ *  and scrolls it back into view. When focus reaches the last row,
+ *  OnNearBottomListener fires once per tile count — the host appends
+ *  the next page with appendTiles(), which re-arms the signal. */
+public class FocusGrid extends ScrollView {
+
+    public interface OnTileClickListener {
+        void onTileClick(TileView tile, JSONObject data, int index);
+    }
+
+    public interface OnTileLongClickListener {
+        /** @return true if consumed (e.g. TileMenu was shown). */
+        boolean onTileLongClick(TileView tile, JSONObject data, int index);
+    }
+
+    public interface OnExitLeftListener {
+        /** DPAD_LEFT pressed in the first column.
+         *  @return true if the host took the focus (e.g. filter panel). */
+        boolean onExitLeft(TileView tile, int index);
+    }
+
+    public interface OnNearBottomListener {
+        /** Focus entered the last row; host may appendTiles() the next page. */
+        void onNearBottom();
+    }
+
+    public interface OnTileFocusListener {
+        void onTileFocus(TileView tile, JSONObject data, int index);
+    }
+
+    public static final int DEFAULT_COLUMNS = 6;
+
+    private final GridLayout grid;
+    private final List<TileView> tiles = new ArrayList<>();
+    private int columns;
+    private int tileWdp = TileView.DEFAULT_POSTER_W_DP;
+    private int tileHdp = TileView.DEFAULT_POSTER_H_DP;
+    private int gapXdp = 12;
+    private int gapYdp = 16;
+
+    private int focusedIndex = -1;   // the remembered position (§1.4)
+    private int nearBottomFiredForCount = -1;
+
+    private OnTileClickListener clickListener;
+    private OnTileLongClickListener longClickListener;
+    private OnExitLeftListener exitLeftListener;
+    private OnNearBottomListener nearBottomListener;
+    private OnTileFocusListener focusListener;
+
+    public FocusGrid(Context ctx) {
+        this(ctx, DEFAULT_COLUMNS);
+    }
+
+    public FocusGrid(Context ctx, AttributeSet attrs) {
+        this(ctx, DEFAULT_COLUMNS);
+    }
+
+    public FocusGrid(Context ctx, int columns) {
+        super(ctx);
+        this.columns = Math.max(1, columns);
+        setFillViewport(true);
+        setVerticalScrollBarEnabled(false);
+        setClipChildren(false);      // focused tile scales x1.06 over the gaps
+        setClipToPadding(false);
+        setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
+        setFocusable(false);
+
+        grid = new GridLayout(ctx);
+        grid.setColumnCount(this.columns);
+        grid.setClipChildren(false);
+        grid.setClipToPadding(false);
+        // Room for the focus scale of the edge tiles.
+        grid.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 8),
+                Theme.dp(ctx, 8), Theme.dp(ctx, 8));
+        addView(grid, new LayoutParams(LayoutParams.WRAP_CONTENT,
+                LayoutParams.WRAP_CONTENT));
+    }
+
+    // ------------------------------------------------------------------ config
+    public int getColumns() { return columns; }
+
+    /** Relayout with a new column count; tile data and focus memory stay. */
+    public void setColumns(int value) {
+        int next = Math.max(1, value);
+        if (next == columns) return;
+        columns = next;
+        grid.setColumnCount(columns);
+        for (int i = 0; i < tiles.size(); i++)
+            tiles.get(i).setLayoutParams(cellParams(i));
+        grid.requestLayout();
+    }
+
+    public void setGapsDp(int gapX, int gapY) {
+        gapXdp = Math.max(0, gapX);
+        gapYdp = Math.max(0, gapY);
+        for (int i = 0; i < tiles.size(); i++)
+            tiles.get(i).setLayoutParams(cellParams(i));
+        grid.requestLayout();
+    }
+
+    // ------------------------------------------------------------------- tiles
+    /** Replace all tiles. tileW/tileH are the poster size in dp, passed to
+     *  every TileView and remembered for appendTiles(). Focus memory is
+     *  reset: new content starts at the first tile (§1.4). */
+    public void setTiles(JSONArray data, int tileW, int tileH) {
+        if (tileW > 0) tileWdp = tileW;
+        if (tileH > 0) tileHdp = tileH;
+        tiles.clear();
+        grid.removeAllViews();
+        focusedIndex = -1;
+        nearBottomFiredForCount = -1;
+        appendTiles(data);
+        scrollTo(0, 0);
+    }
+
+    /** Append a page (endless feed, §3.2). Focus and scroll are untouched;
+     *  the onNearBottom signal re-arms because the last row moved down. */
+    public void appendTiles(JSONArray data) {
+        if (data == null) return;
+        Context ctx = getContext();
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject item = data.optJSONObject(i);
+            if (item == null) continue;
+            // A tile without a title is not drawn at all (§2.2).
+            if (item.optString("title", "").isEmpty()) continue;
+            TileView tile = new TileView(ctx, tileWdp, tileHdp);
+            tile.bind(item);
+            wireTile(tile);
+            grid.addView(tile, cellParams(tiles.size()));
+            tiles.add(tile);
+        }
+        if (focusedIndex >= tiles.size()) focusedIndex = tiles.size() - 1;
+    }
+
+    public void clearTiles() {
+        tiles.clear();
+        grid.removeAllViews();
+        focusedIndex = -1;
+        nearBottomFiredForCount = -1;
+        scrollTo(0, 0);
+    }
+
+    public int getTileCount() { return tiles.size(); }
+
+    public TileView getTileAt(int index) {
+        return index >= 0 && index < tiles.size() ? tiles.get(index) : null;
+    }
+
+    /** Enrich one already-built tile in place (cardmeta), no grid rebuild. */
+    public boolean enrichTile(int pageId, JSONObject meta) {
+        if (pageId <= 0 || meta == null) return false;
+        for (TileView t : tiles) {
+            if (t.getPageId() == pageId) {
+                t.enrich(meta);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------- focus
+    /** The tile that holds focus now, or null when focus is elsewhere. */
+    public TileView getFocusedTile() {
+        View f = findFocus();
+        return f instanceof TileView ? (TileView) f : null;
+    }
+
+    /** Remembered focus position (-1 = none yet), survives leaving the grid. */
+    public int getFocusedIndex() { return focusedIndex; }
+
+    public void setFocusedIndex(int index) {
+        focusedIndex = tiles.isEmpty() ? -1
+                : Math.max(0, Math.min(index, tiles.size() - 1));
+    }
+
+    /** Put focus back on the remembered tile (first tile if none) and
+     *  scroll it into view. @return true if a tile took focus. */
+    public boolean restoreFocus() {
+        if (tiles.isEmpty()) return false;
+        int target = focusedIndex >= 0 ? Math.min(focusedIndex, tiles.size() - 1) : 0;
+        return focusTile(target);
+    }
+
+    /** Deterministic entry point: focus the first tile. */
+    public boolean focusFirst() {
+        return !tiles.isEmpty() && focusTile(0);
+    }
+
+    public boolean focusTile(int index) {
+        if (index < 0 || index >= tiles.size()) return false;
+        final TileView tile = tiles.get(index);
+        // Post: right after setTiles the grid may not be laid out yet.
+        tile.post(() -> {
+            tile.requestFocus();
+            scrollToTile(tile);
+        });
+        return true;
+    }
+
+    // --------------------------------------------------------------- listeners
+    public void setOnTileClickListener(OnTileClickListener l) { clickListener = l; }
+
+    public void setOnTileClick(OnTileClickListener l) { setOnTileClickListener(l); }
+
+    public void setOnTileLongClickListener(OnTileLongClickListener l) { longClickListener = l; }
+
+    public void setOnTileLongClick(OnTileLongClickListener l) { setOnTileLongClickListener(l); }
+
+    public void setOnExitLeftListener(OnExitLeftListener l) { exitLeftListener = l; }
+
+    public void setOnExitLeft(OnExitLeftListener l) { setOnExitLeftListener(l); }
+
+    public void setOnNearBottomListener(OnNearBottomListener l) { nearBottomListener = l; }
+
+    public void setOnNearBottom(OnNearBottomListener l) { setOnNearBottomListener(l); }
+
+    public void setOnTileFocusListener(OnTileFocusListener l) { focusListener = l; }
+
+    // -------------------------------------------------------------------- keys
+    /** All DPAD movement is resolved here against index/columns, before
+     *  Android's focus search can wander off. Edge presses are consumed
+     *  and do nothing — no wrap, no jump (§1.4). */
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && handleDpad(event.getKeyCode()))
+            return true;
+        return super.dispatchKeyEvent(event);
+    }
+
+    private boolean handleDpad(int keyCode) {
+        TileView current = getFocusedTile();
+        if (current == null) return false;
+        int index = tiles.indexOf(current);
+        if (index < 0) return false;
+        int col = index % columns;
+        int lastRowStart = tiles.size() - 1 - ((tiles.size() - 1) % columns);
+
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+                if (col == 0) {
+                    if (exitLeftListener != null)
+                        exitLeftListener.onExitLeft(current, index);
+                    return true; // consumed either way: taken, or stay put
+                }
+                return focusTile(index - 1);
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                if (col == columns - 1 || index == tiles.size() - 1) return true;
+                return focusTile(index + 1);
+            case KeyEvent.KEYCODE_DPAD_UP:
+                if (index < columns) return true;
+                return focusTile(index - columns);
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                if (index >= lastRowStart) {
+                    fireNearBottom();
+                    return true;
+                }
+                // Partial last row: land on the last tile, never past it.
+                return focusTile(Math.min(index + columns, tiles.size() - 1));
+            default:
+                return false;
+        }
+    }
+
+    // ----------------------------------------------------------------- internals
+    private void wireTile(final TileView tile) {
+        tile.setOnClickListener(v -> {
+            int index = tiles.indexOf(tile);
+            if (clickListener != null && index >= 0)
+                clickListener.onTileClick(tile, tile.getTile(), index);
+        });
+        tile.setOnLongClickListener(v -> {
+            int index = tiles.indexOf(tile);
+            return longClickListener != null && index >= 0
+                    && longClickListener.onTileLongClick(tile, tile.getTile(), index);
+        });
+        tile.setOnFocusChangeListener((v, hasFocus) -> {
+            if (!hasFocus) return;
+            int index = tiles.indexOf(tile);
+            if (index < 0) return;
+            focusedIndex = index;
+            scrollToTile(tile);
+            if (isInLastRow(index)) fireNearBottom();
+            if (focusListener != null)
+                focusListener.onTileFocus(tile, tile.getTile(), index);
+        });
+    }
+
+    private boolean isInLastRow(int index) {
+        if (tiles.isEmpty()) return false;
+        int lastRowStart = tiles.size() - 1 - ((tiles.size() - 1) % columns);
+        return index >= lastRowStart;
+    }
+
+    private void fireNearBottom() {
+        if (nearBottomListener == null) return;
+        if (nearBottomFiredForCount == tiles.size()) return; // once per page
+        nearBottomFiredForCount = tiles.size();
+        nearBottomListener.onNearBottom();
+    }
+
+    private void scrollToTile(TileView tile) {
+        int y = tile.getTop() - Theme.dp(getContext(), 12);
+        if (y < 0) y = 0;
+        // Keep the whole tile visible when it is taller than the rest below.
+        int bottom = tile.getBottom() + Theme.dp(getContext(), 12);
+        if (bottom - getScrollY() > getHeight() && getHeight() > 0)
+            y = Math.max(y, bottom - getHeight());
+        smoothScrollTo(0, y);
+    }
+
+    private GridLayout.LayoutParams cellParams(int index) {
+        Context ctx = getContext();
+        GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
+                GridLayout.spec(index / columns),
+                GridLayout.spec(index % columns));
+        lp.width = Theme.dp(ctx, tileWdp);
+        lp.height = LayoutParams.WRAP_CONTENT;
+        // Gaps between tiles only; GridLayout aligns tiles by the poster's
+        // top edge because every cell starts at the same row top (§3.0).
+        lp.leftMargin = index % columns == 0 ? 0 : Theme.dp(ctx, gapXdp);
+        lp.topMargin = index < columns ? 0 : Theme.dp(ctx, gapYdp);
+        return lp;
+    }
+}
