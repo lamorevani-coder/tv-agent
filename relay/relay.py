@@ -219,6 +219,7 @@ ACTION_SCOPES = {
     "seasonvar.status": "observe", "seasonvar.updates": "observe",
     "seasonvar.search": "observe", "seasonvar.card": "observe",
     "seasonvar.catalog": "observe", "seasonvar.filters": "observe",
+    "seasonvar.soon": "observe",
     "seasonvar.resume": "observe", "seasonvar.play": "media",
     "ui.shot": "screenshot", "screen.shot": "screenshot",
     "device.screenshot": "screenshot",
@@ -433,6 +434,7 @@ def build_profile(report):
             actions += ["seasonvar.status", "seasonvar.updates",
                         "seasonvar.search", "seasonvar.card",
                         "seasonvar.catalog", "seasonvar.filters",
+                        "seasonvar.soon",
                         "seasonvar.play", "seasonvar.resume"]
     if "music" in streams:
         actions += ["volume.set", "volume.up", "volume.down", "volume.mute",
@@ -922,6 +924,19 @@ class Relay:
         def done(payload, ok=True, error=None):
             return (web.json_response(payload),
                     "executed" if ok else "failed", error)
+
+        def svc_fail(data):
+            """The service answers failures as JSON {ok: false, error}
+            (surfaced by seasonvar_api with _status). Until 0.4.9 the
+            read branches below never looked at it and wrapped the
+            empty result as ok:true — a service outage read as an
+            empty catalog. Play checked it from the start; every
+            branch now does."""
+            if isinstance(data, dict) and data.get("ok") is False:
+                err = data.get("error") or "seasonvar_error"
+                return done({"ok": False, "error": err},
+                            ok=False, error=err)
+            return None
         if action in ("seasonvar.enable", "seasonvar.disable"):
             return done({"ok": False, "error": "module_error: owner_choice_required"},
                         ok=False, error="module_error: owner_choice_required")
@@ -931,16 +946,31 @@ class Relay:
                     seasonvar_api, "/api/health", None, 10)
                 caps = (self.registry.get(device) or {}).get("capabilities") or {}
                 active = caps.get("active_modules") or []
+                # Honest service state (0.4.9): "up" only when the
+                # health reply itself says ok — previously the field
+                # was hardcoded and a dead service reported "up".
+                svc_ok = isinstance(health, dict) and health.get("ok") is not False
                 result = {
                     "module": "seasonvar",
                     "session": health.get("session", "guest"),
                     "enabled": "seasonvar" in active,
-                    "service": "up"}
+                    "service": "up" if svc_ok else "down"}
+                if not svc_ok:
+                    result["service_error"] = health.get("error") or "seasonvar_error"
                 if health.get("premium_until"):
                     result["premium_until"] = health["premium_until"]
                 return done({"ok": True, "result": result})
             if action == "seasonvar.updates":
                 data = await asyncio.to_thread(seasonvar_api, "/api/updates")
+                fail = svc_fail(data)
+                if fail:
+                    return fail
+                return done({"ok": True, "result": {"items": data.get("items", [])}})
+            if action == "seasonvar.soon":
+                data = await asyncio.to_thread(seasonvar_api, "/api/soon")
+                fail = svc_fail(data)
+                if fail:
+                    return fail
                 return done({"ok": True, "result": {"items": data.get("items", [])}})
             if action == "seasonvar.search":
                 q = str(args.get("q") or "").strip()
@@ -948,6 +978,9 @@ class Relay:
                     return done({"ok": False, "error": "q_required"},
                                 ok=False, error="q_required")
                 data = await asyncio.to_thread(seasonvar_api, "/api/search", {"q": q})
+                fail = svc_fail(data)
+                if fail:
+                    return fail
                 return done({"ok": True, "result": {"items": data.get("items", [])}})
             if action == "seasonvar.card":
                 # Now via /api/card (DESIGN-NEW.md §4.3): the service's
@@ -962,10 +995,16 @@ class Relay:
                 if args.get("page_id") is not None:
                     params["page_id"] = args.get("page_id")
                 data = await asyncio.to_thread(seasonvar_api, "/api/card", params)
+                fail = svc_fail(data)
+                if fail:
+                    return fail
                 card = data.get("card")
                 return done({"ok": True, "result": {"serial": card, "card": card}})
             if action == "seasonvar.filters":
                 data = await asyncio.to_thread(seasonvar_api, "/api/filters")
+                fail = svc_fail(data)
+                if fail:
+                    return fail
                 return done({"ok": True, "result": {"filters": data.get("filters")}})
             if action == "seasonvar.catalog":
                 params = {}
@@ -973,8 +1012,14 @@ class Relay:
                     v = args.get(k)
                     if v is not None and str(v) != "":
                         params[k] = str(v)
+                for k in ("fhd", "hd", "subs"):
+                    if args.get(k):
+                        params[k] = "1"
                 data = await asyncio.to_thread(
                     seasonvar_api, "/api/catalog", params, 90)
+                fail = svc_fail(data)
+                if fail:
+                    return fail
                 return done({"ok": True, "result": {"catalog": data.get("catalog")}})
             if action == "seasonvar.play":
                 url = str(args.get("url") or "")
@@ -1031,8 +1076,25 @@ class Relay:
                     "url": file_url,
                     "title": (serial_title + " — " + ep_title).strip(" —"),
                     "progress_key": "sv|%s|%s|%s" % (url, tr_key, ep_no),
+                    # Player OSD facts (0.4.9): the voice label and
+                    # the episode's subtitle track, when the site
+                    # names them — the player shows them in its OSD.
+                    "translation_label": play.get("translation_label") or "",
+                    "subtitle": play.get("subtitle") or "",
                 }
                 total = play.get("episodes_total") or 0
+                # Season vs series finale (0.4.9): next_final used to
+                # be set whenever the queue ended at the season's last
+                # episode, so the player announced «последняя серия»
+                # at every season boundary. It is a SERIES finale
+                # only when this season is the serial's last one (or
+                # the site names no season list at all); a mere season
+                # end goes out as next_season_final.
+                season_no = play.get("season_number")
+                seasons_total = play.get("seasons_total")
+                last_is_series_final = (
+                    not seasons_total or not season_no
+                    or season_no >= seasons_total)
                 if ep_no and total:
                     next_numbers = list(range(ep_no + 1, total + 1))
                     if next_numbers:
@@ -1049,10 +1111,16 @@ class Relay:
                         media_args["next_keys"] = [
                             "sv|%s|%s|%s" % (url, tr_key, n)
                             for n in next_numbers]
-                        # The last queued episode is the season finale.
-                        media_args["next_final"] = True
+                        # The last queued episode ends this season.
+                        if last_is_series_final:
+                            media_args["next_final"] = True
+                        else:
+                            media_args["next_season_final"] = True
                     elif ep_no == total:
-                        media_args["next_final"] = True
+                        if last_is_series_final:
+                            media_args["next_final"] = True
+                        else:
+                            media_args["next_season_final"] = True
                 media_body = dict(body)
                 media_body["action"] = "media.play"
                 media_body["args"] = media_args
@@ -1425,13 +1493,27 @@ class Relay:
         (same auth pattern as /agent/update.json): the module renders
         catalog screens from the server-side service and never talks to
         seasonvar.ru itself. kind in {status, resume, updates, search,
-        serial, card, cardmeta, catalog, filters, play, top}."""
+        serial, card, cardmeta, catalog, filters, play, top, soon}."""
         if not self._device_auth(request):
             return web.json_response({"error": "unauthorized"}, status=401)
         kind = request.match_info["kind"]
+
+        def svc_error(data):
+            """Service failure JSON -> honest ok:false reply (0.4.9;
+            play/top/resume checked this from the start, the other
+            kinds wrapped failures as empty ok:true results)."""
+            if isinstance(data, dict) and data.get("ok") is False:
+                return web.json_response(
+                    {"ok": False,
+                     "error": data.get("error") or "seasonvar_error"},
+                    status=int(data.get("_status", 502)))
+            return None
         try:
             if kind == "status":
                 data = await asyncio.to_thread(seasonvar_api, "/api/health", None, 10)
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 out = {"ok": True, "session": data.get("session", "guest")}
                 if data.get("premium_until"):
                     out["premium_until"] = data["premium_until"]
@@ -1445,18 +1527,33 @@ class Relay:
                 return web.json_response({"ok": True, "resume": data.get("resume")})
             if kind == "updates":
                 data = await asyncio.to_thread(seasonvar_api, "/api/updates")
+                fail = svc_error(data)
+                if fail:
+                    return fail
+                return web.json_response({"ok": True, "items": data.get("items", [])})
+            if kind == "soon":
+                data = await asyncio.to_thread(seasonvar_api, "/api/soon")
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "items": data.get("items", [])})
             if kind == "search":
                 q = request.query.get("q", "").strip()
                 if not q:
                     return web.json_response({"ok": False, "error": "q_required"}, status=400)
                 data = await asyncio.to_thread(seasonvar_api, "/api/search", {"q": q})
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "items": data.get("items", [])})
             if kind == "serial":
                 url = request.query.get("url", "")
                 if not url:
                     return web.json_response({"ok": False, "error": "url_required"}, status=400)
                 data = await asyncio.to_thread(seasonvar_api, "/api/serial", {"url": url})
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "serial": data.get("serial")})
             if kind == "card":
                 params = {}
@@ -1465,23 +1562,36 @@ class Relay:
                     if v:
                         params[k] = v
                 data = await asyncio.to_thread(seasonvar_api, "/api/card", params)
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "card": data.get("card")})
             if kind == "cardmeta":
                 data = await asyncio.to_thread(
                     seasonvar_api, "/api/cardmeta",
                     {"ids": request.query.get("ids", "")})
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "items": data.get("items", {})})
             if kind == "filters":
                 data = await asyncio.to_thread(seasonvar_api, "/api/filters")
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "filters": data.get("filters")})
             if kind == "catalog":
                 params = {}
-                for k in ("origin", "country", "genre", "year", "sort", "page"):
+                for k in ("origin", "country", "genre", "year", "sort", "page",
+                          "fhd", "hd", "subs"):
                     v = request.query.get(k)
                     if v:
                         params[k] = v
                 data = await asyncio.to_thread(
                     seasonvar_api, "/api/catalog", params, 90)
+                fail = svc_error(data)
+                if fail:
+                    return fail
                 return web.json_response({"ok": True, "catalog": data.get("catalog")})
             if kind == "play":
                 url = request.query.get("url", "")
@@ -1502,8 +1612,12 @@ class Relay:
                 period = request.query.get("period") or "day"
                 if period not in ("day", "week", "month"):
                     period = "day"
+                top_params = {"period": period}
+                quality = request.query.get("quality")
+                if quality in ("fhd", "hd", "subs"):
+                    top_params["quality"] = quality
                 data = await asyncio.to_thread(
-                    seasonvar_api, "/api/top", {"period": period})
+                    seasonvar_api, "/api/top", top_params)
                 if data.get("ok") is False:
                     return web.json_response(
                         {"ok": False, "error": data.get("error") or "seasonvar_error"},

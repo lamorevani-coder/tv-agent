@@ -49,6 +49,10 @@ public class CatalogScreen extends LinearLayout {
     private String catGenreName = null;
     private Integer catYear = null;
     private String catSort = "added";
+    // Quality toggles (0.4.9): the site filter's own checkboxes.
+    private boolean catFhd = false;
+    private boolean catHd = false;
+    private boolean catSubs = false;
     private JSONObject filtersCache = null;
 
     private int page = 0;
@@ -113,7 +117,7 @@ public class CatalogScreen extends LinearLayout {
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { }
+                @Override public void onChanged() { loadFirstPage(); }
             });
             return true;
         });
@@ -227,6 +231,20 @@ public class CatalogScreen extends LinearLayout {
                                     "imdb", "year", "title"}[i];
                             filtersChanged(row);
                         }));
+        // Quality toggles (0.4.9): the site filter's own checkboxes
+        // (filter[fhd] / filter[hd] / filter[sub]), one row each.
+        addPanelRow("FullHD: " + (catFhd ? "да" : "нет"), row -> {
+            catFhd = !catFhd;
+            filtersChanged(row);
+        });
+        addPanelRow("HD: " + (catHd ? "да" : "нет"), row -> {
+            catHd = !catHd;
+            filtersChanged(row);
+        });
+        addPanelRow("Субтитры: " + (catSubs ? "да" : "нет"), row -> {
+            catSubs = !catSubs;
+            filtersChanged(row);
+        });
         addPanelRow("Сбросить фильтры", row -> {
             catOrigin = "all";
             catCountry = null;
@@ -234,6 +252,9 @@ public class CatalogScreen extends LinearLayout {
             catGenreName = null;
             catYear = null;
             catSort = "added";
+            catFhd = false;
+            catHd = false;
+            catSubs = false;
             filtersChanged(row);
         });
     }
@@ -298,6 +319,7 @@ public class CatalogScreen extends LinearLayout {
         final int gen = append ? generation : ++generation;
         final String origin = catOrigin, country = catCountry, sort = catSort;
         final Integer genre = catGenre, year = catYear;
+        final boolean fhd = catFhd, hd = catHd, subs = catSubs;
         if (!append) {
             summary.setText("Загрузка…");
             endLabel.setVisibility(GONE);
@@ -306,7 +328,8 @@ public class CatalogScreen extends LinearLayout {
             JSONObject cat = null;
             try {
                 cat = SeasonvarClient.catalog(getContext(), origin, country,
-                        genre, year, sort, targetPage).optJSONObject("catalog");
+                        genre, year, sort, targetPage, fhd, hd, subs)
+                        .optJSONObject("catalog");
                 if (cat == null) throw new Exception("empty");
             } catch (Exception e) {
                 cat = null;
@@ -343,7 +366,10 @@ public class CatalogScreen extends LinearLayout {
         page = cat.optInt("page", append ? page + 1 : 1);
         pages = cat.optInt("pages", 1);
         summary.setText("Всего " + total + " · страница " + page + " из " + pages);
-        JSONArray items = cat.optJSONArray("items");
+        // Blacklist (0.4.9): hidden serials leave the data before
+        // the grid sees the page (indices stay consistent).
+        JSONArray items = LocalStore.withoutBlacklisted(
+                getContext(), cat.optJSONArray("items"));
 
         if (!append) {
             grid.setTiles(items, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);

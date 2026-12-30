@@ -150,6 +150,7 @@ public class PlayerActivity extends Activity {
     // 0.4.5: OSD + resume state.
     private LinearLayout osd;
     private TextView osdTitle;
+    private TextView osdMeta;
     private TextView osdState;
     private TextView osdTime;
     private ProgressBar osdBar;
@@ -181,12 +182,21 @@ public class PlayerActivity extends Activity {
         final String bakedUrl;
         final String title;
         final String key;
+        /** The episode's subtitle track reference, when the source
+         *  named one (0.4.9, for the OSD indicator). */
+        final String subtitle;
 
         NextItem(String resolveUrl, String bakedUrl, String title, String key) {
+            this(resolveUrl, bakedUrl, title, key, "");
+        }
+
+        NextItem(String resolveUrl, String bakedUrl, String title, String key,
+                 String subtitle) {
             this.resolveUrl = resolveUrl == null ? "" : resolveUrl;
             this.bakedUrl = bakedUrl == null ? "" : bakedUrl;
             this.title = title == null ? "" : title;
             this.key = key == null ? "" : key;
+            this.subtitle = subtitle == null ? "" : subtitle;
         }
     }
 
@@ -198,6 +208,19 @@ public class PlayerActivity extends Activity {
     /** The last queued episode is the serial's final one; with an
      *  empty queue, the current episode is final. */
     private boolean nextFinal;
+    /** The queue ends at a SEASON finale only (0.4.9): the end panel
+     *  says «последняя серия сезона», never «последняя серия». */
+    private boolean nextSeasonFinal;
+    /** Generation of the current play() (0.4.9): a resolveNext reply
+     *  that lands after a newer play()/startNext() is stale and must
+     *  not start an episode over the newer intent — 0.4.8 checked
+     *  only isFinishing(), so a late resolve could hijack the video
+     *  the viewer had just replaced. */
+    private int playGeneration;
+    /** OSD facts (0.4.9): voice label and subtitle presence for the
+     *  CURRENT episode, from the play intent / queue item. */
+    private String voiceLabel = "";
+    private String subtitleRef = "";
     /** The resume-choice panel is offered only for the play() that
      *  came from an intent, never for in-player next-episode switches. */
     private boolean initialPlay = true;
@@ -368,6 +391,9 @@ public class PlayerActivity extends Activity {
             } else if (nextFinal) {
                 flashBadge("Это последняя серия");
                 ui.postDelayed(() -> { if (!isFinishing()) finish(); }, 3000);
+            } else if (nextSeasonFinal) {
+                flashBadge("Это последняя серия сезона");
+                ui.postDelayed(() -> { if (!isFinishing()) finish(); }, 3000);
             } else {
                 finish();
             }
@@ -392,11 +418,16 @@ public class PlayerActivity extends Activity {
         if (!MediaModule.canPlay(this)) { finish(); return; }
         String url = intent != null ? intent.getStringExtra("url") : null;
         if (url == null || url.isEmpty()) { finish(); return; }
+        playGeneration++;
         currentUrl = url;
         title = intent.getStringExtra("title");
         if (title == null) title = "";
         progressKey = intent.getStringExtra("progress_key");
         if (progressKey == null) progressKey = "";
+        voiceLabel = intent.getStringExtra("translation_label");
+        if (voiceLabel == null) voiceLabel = "";
+        subtitleRef = intent.getStringExtra("subtitle");
+        if (subtitleRef == null) subtitleRef = "";
         startPositionMs = intent.getLongExtra("start_position_ms", 0);
         if (startPositionMs < 0) startPositionMs = 0;
         // Next-episode queue (0.4.6; resolve URLs added 0.4.7). The
@@ -407,10 +438,12 @@ public class PlayerActivity extends Activity {
         resolvingNext = false;
         resolveError = false;
         nextFinal = intent.getBooleanExtra("next_final", false);
+        nextSeasonFinal = intent.getBooleanExtra("next_season_final", false);
         java.util.ArrayList<String> qUrls = intent.getStringArrayListExtra("next_urls");
         java.util.ArrayList<String> qTitles = intent.getStringArrayListExtra("next_titles");
         java.util.ArrayList<String> qKeys = intent.getStringArrayListExtra("next_keys");
         java.util.ArrayList<String> qResolve = intent.getStringArrayListExtra("next_resolve_urls");
+        java.util.ArrayList<String> qSubs = intent.getStringArrayListExtra("next_subtitles");
         int qn = 0;
         if (qUrls != null) qn = Math.max(qn, qUrls.size());
         if (qResolve != null) qn = Math.max(qn, qResolve.size());
@@ -421,7 +454,8 @@ public class PlayerActivity extends Activity {
                 continue;
             nextQueue.add(new NextItem(resolve, baked,
                     qTitles != null && i < qTitles.size() ? qTitles.get(i) : null,
-                    qKeys != null && i < qKeys.size() ? qKeys.get(i) : null));
+                    qKeys != null && i < qKeys.size() ? qKeys.get(i) : null,
+                    qSubs != null && i < qSubs.size() ? qSubs.get(i) : null));
         }
         // Self-resume (0.4.6): a caller that passes only a
         // progress_key (the relay's seasonvar.play did exactly that)
@@ -475,6 +509,19 @@ public class PlayerActivity extends Activity {
         osdTitle.setSingleLine(true);
         osdTitle.setEllipsize(android.text.TextUtils.TruncateAt.END);
         osd.addView(osdTitle);
+        // Voice / subtitles line (0.4.9): shown only when the source
+        // actually named them — an unnamed voice stays unlabelled,
+        // never guessed.
+        osdMeta = new TextView(this);
+        osdMeta.setTextColor(0xFF9FB2CC);
+        osdMeta.setTextSize(15);
+        osdMeta.setSingleLine(true);
+        osdMeta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams metaLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        metaLp.topMargin = dp(3);
+        osd.addView(osdMeta, metaLp);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -653,7 +700,12 @@ public class PlayerActivity extends Activity {
                 @Override public void onSkipToNext() { skipToNext(); }
                 @Override public void onSkipToPrevious() { seekBy(-SEEK_MEDIA_KEY_MS); }
             }, ui);
-            session.setFlags(0);
+            // 0.4.9: declare the standard handler flags instead of 0
+            // (the session claimed no capabilities while its callback
+            // handled them). The direct AgentService key path does not
+            // depend on these flags and is untouched.
+            session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                    | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
             session.setActive(true);
             publishState();
         } catch (Exception ignored) {
@@ -805,12 +857,15 @@ public class PlayerActivity extends Activity {
     }
 
     /** One fresh-resolve attempt; on failure exactly one retry, then
-     *  the baked URL, then the honest error panel (0.4.7). */
+     *  the baked URL, then the honest error panel (0.4.7). The reply
+     *  is generation-checked (0.4.9): a resolve that lands after the
+     *  viewer already replaced the video must not hijack it. */
     private void resolveNext(final NextItem item, final int attempt) {
+        final int gen = playGeneration;
         new Thread(() -> {
             final String file = fetchResolve(item.resolveUrl);
             ui.post(() -> {
-                if (isFinishing()) return;
+                if (isFinishing() || gen != playGeneration) return;
                 if (file != null && !file.isEmpty()) {
                     resolvingNext = false;
                     startNext(item, file);
@@ -889,10 +944,12 @@ public class PlayerActivity extends Activity {
 
     /** Actually switch the video to the (fresh or baked) next file. */
     private void startNext(NextItem item, String fileUrl) {
+        playGeneration++;
         pendingNext = null;
         currentUrl = fileUrl;
         title = item.title;
         progressKey = item.key;
+        subtitleRef = item.subtitle;
         startPositionMs = 0;
         // The next episode may have its own saved point: apply it
         // silently (no choice panel mid-binge).
@@ -927,6 +984,8 @@ public class PlayerActivity extends Activity {
             goNext();
         } else if (nextFinal) {
             flashBadge("Это последняя серия");
+        } else if (nextSeasonFinal) {
+            flashBadge("Это последняя серия сезона");
         } else {
             flashBadge("Следующая серия не подготовлена");
         }
@@ -1010,6 +1069,16 @@ public class PlayerActivity extends Activity {
         if (video == null || osdTitle == null) return;
         osdTitle.setText(title);
         osdTitle.setVisibility(title.isEmpty() ? View.GONE : View.VISIBLE);
+        if (osdMeta != null) {
+            StringBuilder mb = new StringBuilder();
+            if (!voiceLabel.isEmpty()) mb.append("Озвучка: ").append(voiceLabel);
+            if (!subtitleRef.isEmpty()) {
+                if (mb.length() > 0) mb.append(" · ");
+                mb.append("Субтитры: есть");
+            }
+            osdMeta.setText(mb.toString());
+            osdMeta.setVisibility(mb.length() == 0 ? View.GONE : View.VISIBLE);
+        }
         boolean playing = false;
         long pos = 0, dur = -1;
         try {
@@ -1053,6 +1122,15 @@ public class PlayerActivity extends Activity {
     private boolean handleTransportKey(KeyEvent event) {
         int code = event.getKeyCode();
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        // Volume keys are never transport (0.4.9): the panel branches
+        // below swallow EVERY key, so the remote's volume rocker died
+        // while a panel was up — they must fall through to the system
+        // handler in every player state.
+        if (code == KeyEvent.KEYCODE_VOLUME_UP
+                || code == KeyEvent.KEYCODE_VOLUME_DOWN
+                || code == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return false;
+        }
         // Resume choice (0.4.6): the panel owns the keys until the
         // viewer decides; Back leaves without touching the record.
         if (choosing) {
@@ -1074,6 +1152,12 @@ public class PlayerActivity extends Activity {
                     confirmResumeChoice();
                     return true;
                 case KeyEvent.KEYCODE_BACK:
+                    // "Without touching the record" is literal (0.4.9):
+                    // onDestroy saves whenever progressSavedOnExit is
+                    // false, and the choice panel is up precisely
+                    // because a record exists — a plain finish() here
+                    // overwrote it with the unstarted position.
+                    progressSavedOnExit = true;
                     finish();
                     return true;
                 default:

@@ -19,21 +19,30 @@ import java.util.List;
  *  default); the service parses the same .pgs-search-wrap blocks as
  *  search.
  *
- *  Honest note: the «1080 / HD / CC / RU» marks on the site's top
- *  page are FILTER toggles, not per-card badges — the card data
- *  carries no badges, so none are drawn or invented here. */
+ *  Honest note: the «1080 / HD / CC» marks on the site's top page
+ *  are FILTER toggles, not per-card badges — no badges are drawn.
+ *  The toggles themselves are wired since 0.4.9 as the quality row:
+ *  the top page's HTML carries no per-item quality data, so the
+ *  service intersects the top list with the catalog filter's id
+ *  set for the chosen flag (its own site data, nothing invented). */
 public class TopScreen extends LinearLayout {
 
     private static final int COLUMNS = 7;
     private static final String[] PERIOD_KEYS = {"day", "week", "month"};
     private static final String[] PERIOD_LABELS = {"День", "Неделя", "Месяц"};
+    /** Quality cuts (0.4.9): the site top page's own fhdTop/hdTop/
+     *  subTop checkboxes; null = the full list. */
+    private static final String[] QUALITY_KEYS = {null, "fhd", "hd", "subs"};
+    private static final String[] QUALITY_LABELS = {"Всё", "FullHD", "HD", "Субтитры"};
 
     private final ScreenHost host;
     private final TextView status;
     private final List<TextView> periodChips = new ArrayList<>();
+    private final List<TextView> qualityChips = new ArrayList<>();
     private final FocusGrid grid;
     private final FocusLine focusLine;
     private int periodIndex = 0;
+    private int qualityIndex = 0;
     private int generation = 0;
 
     public TopScreen(Context ctx, ScreenHost host) {
@@ -77,6 +86,34 @@ public class TopScreen extends LinearLayout {
         addView(headRow);
         refreshChips();
 
+        // Quality row (0.4.9): same chip language as the periods.
+        LinearLayout qualityRow = new LinearLayout(ctx);
+        qualityRow.setOrientation(HORIZONTAL);
+        qualityRow.setGravity(Gravity.CENTER_VERTICAL);
+        LayoutParams qualityRowLp = new LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
+        qualityRowLp.topMargin = Theme.dp(ctx, 10);
+        for (int i = 0; i < QUALITY_LABELS.length; i++) {
+            final int index = i;
+            TextView chip = new TextView(ctx);
+            chip.setText(QUALITY_LABELS[i]);
+            chip.setGravity(Gravity.CENTER);
+            chip.setSingleLine(true);
+            chip.setFocusable(true);
+            chip.setFocusableInTouchMode(false);
+            chip.setClickable(true);
+            chip.setOnClickListener(v -> selectQuality(index));
+            chip.setOnFocusChangeListener((v, hasFocus) -> styleQualityChip(chip, index, hasFocus));
+            chip.setTag(index);
+            qualityChips.add(chip);
+            LayoutParams lp = new LayoutParams(
+                    LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 36));
+            if (i > 0) lp.leftMargin = Theme.dp(ctx, 10);
+            qualityRow.addView(chip, lp);
+        }
+        addView(qualityRow, qualityRowLp);
+        refreshQualityChips();
+
         status = new TextView(ctx);
         Theme.applyBody(status);
         status.setFocusable(false);
@@ -99,7 +136,7 @@ public class TopScreen extends LinearLayout {
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { }
+                @Override public void onChanged() { load(); }
             });
             return true;
         });
@@ -135,6 +172,32 @@ public class TopScreen extends LinearLayout {
         load();
     }
 
+    private void selectQuality(int index) {
+        if (index == qualityIndex && grid.getTileCount() > 0) return;
+        qualityIndex = index;
+        refreshQualityChips();
+        load();
+    }
+
+    private void refreshQualityChips() {
+        for (TextView chip : qualityChips) {
+            Object tag = chip.getTag();
+            styleQualityChip(chip, tag instanceof Integer ? (Integer) tag : -1, chip.hasFocus());
+        }
+    }
+
+    private void styleQualityChip(TextView chip, int index, boolean focused) {
+        Context ctx = getContext();
+        boolean active = index == qualityIndex;
+        Theme.applyChipText(chip, active);
+        chip.setBackground(focused && !active
+                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
+                : Theme.chipBackground(ctx, active));
+        if (focused && !active) chip.setTextColor(Theme.TEXT);
+        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
+                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+    }
+
     private void refreshChips() {
         for (TextView chip : periodChips) {
             Object tag = chip.getTag();
@@ -162,10 +225,12 @@ public class TopScreen extends LinearLayout {
         grid.setVisibility(GONE);
         final int gen = ++generation;
         final String period = PERIOD_KEYS[periodIndex];
+        final String quality = QUALITY_KEYS[qualityIndex];
         host.io().execute(() -> {
             JSONArray items = null;
             try {
-                items = SeasonvarClient.top(getContext(), period).optJSONArray("items");
+                items = SeasonvarClient.top(getContext(), period, quality)
+                        .optJSONArray("items");
             } catch (Exception e) {
                 items = null;
             }
@@ -178,7 +243,8 @@ public class TopScreen extends LinearLayout {
                     status.setVisibility(VISIBLE);
                     return;
                 }
-                grid.setTiles(result, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
+                grid.setTiles(LocalStore.withoutBlacklisted(getContext(), result),
+                        Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
                 if (grid.getTileCount() == 0) {
                     status.setText("Сайт не отдал топ за этот период.");
                     status.setVisibility(VISIBLE);

@@ -12,6 +12,7 @@ import android.widget.TextView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.tvagent.PlayerActivity;
 
 import java.util.Iterator;
 
@@ -41,6 +42,7 @@ public class TileView extends FrameLayout {
     private final FrameLayout posterFrame;
     private final ImageView poster;
     private final TextView seasonsBadge;
+    private final TextView marksBadge;
     private final TextView title;
     private final TextView titleEn;
     private final TextView meta;
@@ -114,6 +116,27 @@ public class TileView extends FrameLayout {
                 Gravity.TOP | Gravity.END);
         badgeLp.setMargins(0, Theme.dp(ctx, 6), Theme.dp(ctx, 6), 0);
         posterFrame.addView(seasonsBadge, badgeLp);
+
+        // Marks badge (0.4.9, wave 2): voice studio and/or a CC mark
+        // at the poster's top-left — ONLY from fields the feed really
+        // carries (studio is parsed by the service out of update
+        // titles; a tile without the field draws no badge, nothing is
+        // inferred from the title or guessed).
+        marksBadge = new TextView(ctx);
+        Theme.style(marksBadge, Theme.SP_VOTES, Theme.TEXT, true);
+        marksBadge.setBackground(Theme.chipBackground(ctx, false));
+        marksBadge.setPadding(Theme.dp(ctx, 7), Theme.dp(ctx, 2),
+                Theme.dp(ctx, 7), Theme.dp(ctx, 2));
+        marksBadge.setMaxLines(1);
+        marksBadge.setEllipsize(TextUtils.TruncateAt.END);
+        marksBadge.setClickable(false);
+        marksBadge.setFocusable(false);
+        marksBadge.setVisibility(GONE);
+        FrameLayout.LayoutParams marksLp = new FrameLayout.LayoutParams(
+                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.START);
+        marksLp.setMargins(Theme.dp(ctx, 6), Theme.dp(ctx, 6), 0, 0);
+        posterFrame.addView(marksBadge, marksLp);
 
         // ---- text block: only rows backed by data are visible
         title = new TextView(ctx);
@@ -243,6 +266,10 @@ public class TileView extends FrameLayout {
             seasonsBadge.setVisibility(GONE);
         }
 
+        String marks = d == null ? "" : buildMarks(d);
+        marksBadge.setText(marks);
+        marksBadge.setVisibility(marks.isEmpty() ? GONE : VISIBLE);
+
         chips.removeAllViews();
         if (d != null) {
             addRatingChip(ctx, true, rawRating(d, "kinopoisk"));
@@ -277,12 +304,37 @@ public class TileView extends FrameLayout {
     }
 
     // ---------------------------------------------------------------- helpers
+    /** Studio / subtitle marks for the poster badge, from fields the
+     *  item actually carries; "" when it carries neither. */
+    private static String buildMarks(JSONObject d) {
+        StringBuilder sb = new StringBuilder();
+        appendPart(sb, SeasonvarClient.str(d, "studio"));
+        boolean subs = d.optBoolean("subs", false)
+                || !SeasonvarClient.str(d, "subtitle").isEmpty();
+        if (subs) appendPart(sb, "CC");
+        return sb.toString();
+    }
+
     private static String buildMetaLine(JSONObject d) {
         if (d == null) return "";
         StringBuilder sb = new StringBuilder();
         appendPart(sb, yearString(d));
         appendPart(sb, SeasonvarClient.str(d, "country"));
         appendPart(sb, genresString(d.opt("genres")));
+        if (sb.length() == 0) {
+            // Resume-point caption (0.4.9, Kimi proposal #1's new
+            // part): a «Продолжить просмотр» tile is a progress
+            // record, not a catalog item — it has no year/country,
+            // so its meta line names the episode and the point to
+            // resume from, from the record's own fields.
+            int episode = d.optInt("episode", 0);
+            if (episode > 0) {
+                sb.append("Серия ").append(episode);
+                long pos = d.optLong("position_ms", 0);
+                if (pos > 0 && !d.optBoolean("position_finished", false))
+                    sb.append(" · с ").append(PlayerActivity.formatTime(pos));
+            }
+        }
         return sb.toString();
     }
 

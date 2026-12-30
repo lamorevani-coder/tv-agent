@@ -136,7 +136,7 @@ public class SearchScreen extends LinearLayout {
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { }
+                @Override public void onChanged() { runSearch(); }
             });
             return true;
         });
@@ -378,7 +378,11 @@ public class SearchScreen extends LinearLayout {
                     retryButton.post(retryButton::requestFocus);
                     return;
                 }
-                grid.setTiles(result, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
+                // Blacklist (0.4.9): filtered from the data before
+                // the grid; enrichment uses the same filtered list.
+                final JSONArray shown = LocalStore.withoutBlacklisted(
+                        getContext(), result);
+                grid.setTiles(shown, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
                 if (grid.getTileCount() == 0) {
                     status.setText("Ничего не нашлось по запросу «" + q + "»");
                     status.setVisibility(VISIBLE);
@@ -386,7 +390,7 @@ public class SearchScreen extends LinearLayout {
                 } else {
                     status.setVisibility(GONE);
                     grid.focusFirst();
-                    enrichResults(result);
+                    enrichResults(shown);
                 }
             });
         });

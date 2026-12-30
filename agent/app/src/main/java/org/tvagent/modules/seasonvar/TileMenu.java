@@ -52,8 +52,13 @@ public final class TileMenu {
 
     public static void show(Context ctx, JSONObject tile, Listener listener) {
         if (ctx == null || tile == null) return;
-        final String url = tile.optString("url", "");
+        // Payload strings through SeasonvarClient.str (0.4.9): a JSON
+        // null url/title became the literal string "null" here and
+        // passed the isEmpty() gates below.
+        final String url = SeasonvarClient.str(tile, "url");
         final boolean favorite = !url.isEmpty() && LocalStore.isFavorite(ctx, url);
+        final boolean wanted = !url.isEmpty() && LocalStore.isWanted(ctx, url);
+        final boolean blacklisted = !url.isEmpty() && LocalStore.isBlacklisted(ctx, url);
         final JSONObject progress = url.isEmpty() ? null : LocalStore.getProgress(ctx, url);
         final int episode = progress == null ? 0 : progress.optInt("episode", 0);
 
@@ -68,14 +73,14 @@ public final class TileMenu {
         panel.setPadding(pad, Theme.dp(ctx, 16), pad, Theme.dp(ctx, 16));
 
         TextView heading = new TextView(ctx);
-        heading.setText(tile.optString("title", ""));
+        heading.setText(SeasonvarClient.str(tile, "title"));
         Theme.style(heading, Theme.SP_SHELF_TITLE, Theme.TEXT, true);
         heading.setMaxLines(2);
         heading.setEllipsize(TextUtils.TruncateAt.END);
         heading.setFocusable(false);
         panel.addView(heading, rowLp(ctx, 0));
 
-        String en = tile.optString("title_en", "");
+        String en = SeasonvarClient.str(tile, "title_en");
         if (!en.isEmpty()) {
             TextView sub = new TextView(ctx);
             sub.setText(en);
@@ -115,6 +120,30 @@ public final class TileMenu {
                 if (listener != null) listener.onChanged();
             });
             panel.addView(fav, rowLp(ctx, 8));
+
+            // Local lists (0.4.9, DeepSeek proposal #5): «Хочу
+            // посмотреть» feeds a home shelf; the blacklist hides the
+            // serial from catalog/search/top/updates grids. Both live
+            // only in LocalStore, like favorites.
+            TextView want = item(ctx, wanted
+                    ? "Убрать из «Хочу посмотреть»" : "В «Хочу посмотреть»");
+            want.setOnClickListener(v -> {
+                if (wanted) LocalStore.removeFromWant(ctx, url);
+                else LocalStore.addToWant(ctx, tile);
+                dialog.dismiss();
+                if (listener != null) listener.onChanged();
+            });
+            panel.addView(want, rowLp(ctx, 8));
+
+            TextView black = item(ctx, blacklisted
+                    ? "Убрать из чёрного списка" : "В чёрный список");
+            black.setOnClickListener(v -> {
+                if (blacklisted) LocalStore.removeFromBlacklist(ctx, url);
+                else LocalStore.addToBlacklist(ctx, tile);
+                dialog.dismiss();
+                if (listener != null) listener.onChanged();
+            });
+            panel.addView(black, rowLp(ctx, 8));
         }
 
         TextView hint = new TextView(ctx);

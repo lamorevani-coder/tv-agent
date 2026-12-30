@@ -134,6 +134,9 @@ public class FocusLine extends LinearLayout {
         StringBuilder meta = new StringBuilder();
         appendPart(meta, yearString(tile));
         appendPart(meta, genresString(tile.opt("genres")));
+        // «Скоро на сайте» tiles carry the site's own date line
+        // instead of year/genres (0.4.9).
+        appendPart(meta, SeasonvarClient.str(tile, "date"));
         String kp = ratingText("КП", tile, "kinopoisk");
         appendPart(meta, kp);
         String im = ratingText("IMDb", tile, "imdb");

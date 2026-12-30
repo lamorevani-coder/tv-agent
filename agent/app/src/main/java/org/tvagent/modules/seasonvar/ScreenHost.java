@@ -50,6 +50,10 @@ public interface ScreenHost {
     /** Navigate to the site's «Топ» screen (0.4.7). */
     void goTop();
 
+    /** Navigate to «Скоро на сайте» (0.4.9): the site's upcoming
+     *  list with its own approximate release dates. */
+    void goSoon();
+
     /** Short user-facing message. */
     void toast(String text);
 

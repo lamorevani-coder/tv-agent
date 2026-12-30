@@ -33,6 +33,8 @@ public final class LocalStore {
     public static final String PREFS = "module_seasonvar";
 
     static final String KEY_MY_SERIES = "my_series";
+    static final String KEY_WANT = "want_list";
+    static final String KEY_BLACKLIST = "blacklist";
     static final String KEY_PROGRESS = "watch_progress";
     static final String KEY_TRANSLATION_PREFS = "translation_prefs";
     static final String KEY_SEARCH_HISTORY = "search_history";
@@ -115,6 +117,108 @@ public final class LocalStore {
         }
         addToMySeries(ctx, url, title, poster, pageId);
         return true;
+    }
+
+    // ------------------------------------- want / blacklist (0.4.9)
+    /** Local-only lists (never leave the device): «Хочу посмотреть»
+     *  is a plain bookmark shelf like My Series but without progress
+     *  semantics; «Чёрный список» hides a serial from every list
+     *  screen. Same entry shape as my_series: {url, title, poster?,
+     *  page_id?}, newest first. */
+    public static synchronized JSONArray getWant(Context ctx) {
+        return readArray(store(ctx), KEY_WANT);
+    }
+
+    public static synchronized JSONArray getBlacklist(Context ctx) {
+        return readArray(store(ctx), KEY_BLACKLIST);
+    }
+
+    private static boolean listHas(JSONArray list, String url) {
+        if (url == null || url.isEmpty()) return false;
+        for (int i = 0; i < list.length(); i++) {
+            JSONObject it = list.optJSONObject(i);
+            if (it != null && url.equals(it.optString("url"))) return true;
+        }
+        return false;
+    }
+
+    private static void listAdd(Context ctx, String key, JSONObject serial) {
+        if (serial == null) return;
+        String url = serial.optString("url", "");
+        if (url.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        try {
+            JSONObject entry = new JSONObject()
+                    .put("url", url)
+                    .put("title", serial.optString("title", ""));
+            String poster = serial.optString("poster", "");
+            if (!poster.isEmpty()) entry.put("poster", poster);
+            int pageId = serial.optInt("page_id", 0);
+            if (pageId > 0) entry.put("page_id", pageId);
+            next.put(entry);
+            JSONArray cur = readArray(store(ctx), key);
+            for (int i = 0; i < cur.length(); i++) {
+                JSONObject it = cur.optJSONObject(i);
+                if (it != null && !url.equals(it.optString("url"))) next.put(it);
+            }
+        } catch (Exception ignored) { }
+        store(ctx).edit().putString(key, next.toString()).apply();
+    }
+
+    private static void listRemove(Context ctx, String key, String url) {
+        if (url == null || url.isEmpty()) return;
+        JSONArray next = new JSONArray();
+        JSONArray cur = readArray(store(ctx), key);
+        for (int i = 0; i < cur.length(); i++) {
+            JSONObject it = cur.optJSONObject(i);
+            if (it != null && !url.equals(it.optString("url"))) next.put(it);
+        }
+        store(ctx).edit().putString(key, next.toString()).apply();
+    }
+
+    public static synchronized boolean isWanted(Context ctx, String url) {
+        return listHas(getWant(ctx), url);
+    }
+
+    public static synchronized void addToWant(Context ctx, JSONObject serial) {
+        listAdd(ctx, KEY_WANT, serial);
+    }
+
+    public static synchronized void removeFromWant(Context ctx, String url) {
+        listRemove(ctx, KEY_WANT, url);
+    }
+
+    public static synchronized boolean isBlacklisted(Context ctx, String url) {
+        return listHas(getBlacklist(ctx), url);
+    }
+
+    public static synchronized void addToBlacklist(Context ctx, JSONObject serial) {
+        listAdd(ctx, KEY_BLACKLIST, serial);
+    }
+
+    public static synchronized void removeFromBlacklist(Context ctx, String url) {
+        listRemove(ctx, KEY_BLACKLIST, url);
+    }
+
+    /** Items minus the blacklisted ones, order preserved. Screens
+     *  filter their DATA with this before handing tiles to the grid,
+     *  so grid indices and focus bookkeeping stay consistent. */
+    public static synchronized JSONArray withoutBlacklisted(Context ctx, JSONArray items) {
+        if (items == null) return new JSONArray();
+        JSONArray blocked = getBlacklist(ctx);
+        if (blocked.length() == 0) return items;
+        java.util.HashSet<String> urls = new java.util.HashSet<>();
+        for (int i = 0; i < blocked.length(); i++) {
+            JSONObject it = blocked.optJSONObject(i);
+            if (it != null) urls.add(it.optString("url"));
+        }
+        JSONArray out = new JSONArray();
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject it = items.optJSONObject(i);
+            if (it != null && urls.contains(it.optString("url"))) continue;
+            out.put(it);
+        }
+        return out;
     }
 
     // ------------------------------------------------- watch progress (§3.5)

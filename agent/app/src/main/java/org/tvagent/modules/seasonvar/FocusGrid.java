@@ -153,7 +153,10 @@ public class FocusGrid extends ScrollView {
             JSONObject item = data.optJSONObject(i);
             if (item == null) continue;
             // A tile without a title is not drawn at all (§2.2).
-            if (item.optString("title", "").isEmpty()) continue;
+            // SeasonvarClient.str, not optString (0.4.9): a JSON null
+            // title became the literal string "null" and the tile was
+            // drawn (and counted) instead of skipped.
+            if (SeasonvarClient.str(item, "title").isEmpty()) continue;
             TileView tile = new TileView(ctx, tileWdp, tileHdp);
             tile.bind(item);
             wireTile(tile);

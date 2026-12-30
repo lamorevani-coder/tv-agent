@@ -19,6 +19,8 @@ FAKE = {
     "/api/play": {"ok": True, "play": {"file": "https://cdn.example/ep1.mp4", "title": "1 серия", "serial_title": "Декстер", "translation": "0", "session": "guest"}},
     "/api/filters": {"ok": True, "filters": {"genres": [{"id": 6, "name": "детективы"}], "countries": ["Россия", "США"], "years": [2026, 2025], "sorts": [{"key": "added", "label": "По добавлению"}], "origins": [{"key": "russian", "label": "Российские"}]}},
     "/api/catalog": {"ok": True, "catalog": {"total": 1, "page": 1, "pages": 1, "items": [{"page_id": 7216, "title": "Декстер", "url": "https://seasonvar.ru/serial-7216-x.html", "poster": "https://cdn.svstat.net/oblojka/7216.jpg"}]}},
+    "/api/soon": {"ok": True, "items": [{"page_id": 999010, "title": "Скоро Сериал", "url": "https://seasonvar.ru/serial-999010-x.html", "date": "Ориентировочная дата выхода: 01.01.2027"}]},
+    "/api/top": {"ok": True, "period": "day", "items": [{"page_id": 7216, "title": "Декстер", "url": "https://seasonvar.ru/serial-7216-x.html"}]},
 }
 
 
@@ -536,6 +538,339 @@ class GetSearchTests(unittest.TestCase):
         self.assertEqual(items[0]["poster"],
                          "https://cdn.svstat.net/oblojka/999005.jpg")
         self.assertEqual(items[0]["seasons"], 4)
+
+
+# ------------------------------------------------------------- 0.4.9 relay
+class Seasonvar049Tests(unittest.IsolatedAsyncioTestCase):
+    """Relay fixes of 0.4.9: service errors must surface as ok:false
+    (not as empty ok:true results), status must report a dead service
+    honestly, seasonvar.soon exists on both doors, and the play
+    contract distinguishes a season finale from the series finale."""
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        env = patch.dict(os.environ, RELAY_API_KEY="test-master-key")
+        env.start()
+        self.addCleanup(env.stop)
+        self.api_calls = []
+
+        def recording_api(path, params=None, timeout=30):
+            self.api_calls.append((path, params))
+            return fake_api(path, params, timeout)
+
+        paths = patch.multiple(
+            relay,
+            REGISTRY=tmp.name + "/devices.json",
+            GUESTS_FILE=tmp.name + "/guests.json",
+            PAIRINGS_FILE=tmp.name + "/pairings.json",
+            SHOTS_DIR=tmp.name + "/shots",
+            UPDATE_DIR=tmp.name + "/update",
+            EVENTS_LOG=tmp.name + "/events.log",
+            COMMANDS_LOG=tmp.name + "/commands.jsonl",
+            current_payload=lambda: None,
+            seasonvar_api=recording_api,
+        )
+        paths.start()
+        self.addCleanup(paths.stop)
+        relay.save_registry({
+            "tv-1": {"name": "TV 1", "model": "G05", "token": "tok-1", "last_seen": 100.0},
+            "tv-2": {"name": "TV 2", "model": "G05", "token": "tok-2", "last_seen": 100.0},
+        })
+        self.app = relay.make_app()
+        self.client = TestClient(TestServer(self.app))
+        await self.client.start_server()
+        self.addAsyncCleanup(self.client.close)
+        self.key = {"X-Api-Key": "test-master-key"}
+
+    async def _connect_agent(self, device="tv-2", token="tok-2"):
+        ws = await self.client.ws_connect("/ws")
+        await ws.send_json({
+            "type": "hello", "device_id": device, "name": "TV",
+            "model": "G05", "token": token,
+            "capabilities": {"module_api": 1,
+                             "active_modules": ["seasonvar"]}})
+        msg = await ws.receive_json()
+        self.assertEqual(msg.get("type"), "hello_ok")
+        return ws
+
+    def _fail_api(self, error="svc_dead"):
+        p = patch.object(relay, "seasonvar_api",
+                         lambda path, params=None, timeout=30:
+                         {"ok": False, "error": error, "_status": 502})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_soon_scope_and_advertisement(self):
+        self.assertEqual(relay.scope_for_action("seasonvar.soon"), "observe")
+        report = {"api_level": 30, "module_api": 1,
+                  "active_modules": ["seasonvar"],
+                  "launchable_apps": [], "audio_streams": ["music"],
+                  "screen": {"width": 1920}, "accessibility_enabled": True}
+        prof = relay.build_profile(report)
+        self.assertIn("seasonvar.soon", prof["supported_actions"])
+
+    async def test_cmd_read_branches_surface_service_errors(self):
+        ws = await self._connect_agent()
+        self._fail_api()
+        for action, args in (("seasonvar.updates", {}),
+                             ("seasonvar.search", {"q": "x"}),
+                             ("seasonvar.card", {"url": "https://seasonvar.ru/serial-1-x.html"}),
+                             ("seasonvar.filters", {}),
+                             ("seasonvar.catalog", {}),
+                             ("seasonvar.soon", {})):
+            r = await self.client.post("/cmd", headers=self.key, json={
+                "device": "tv-2", "action": action, "args": args})
+            d = await r.json()
+            self.assertFalse(d["ok"], (action, d))
+            self.assertEqual(d["error"], "svc_dead", action)
+        await ws.close()
+
+    async def test_cmd_status_reports_service_down(self):
+        ws = await self._connect_agent()
+        self._fail_api("health_broken")
+        r = await self.client.post("/cmd", headers=self.key, json={
+            "device": "tv-2", "action": "seasonvar.status", "args": {}})
+        d = await r.json()
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["result"]["service"], "down")
+        self.assertEqual(d["result"]["service_error"], "health_broken")
+        await ws.close()
+
+    async def test_cmd_and_door_soon(self):
+        ws = await self._connect_agent()
+        r = await self.client.post("/cmd", headers=self.key, json={
+            "device": "tv-2", "action": "seasonvar.soon", "args": {}})
+        d = await r.json()
+        self.assertTrue(d["ok"], d)
+        self.assertEqual(d["result"]["items"][0]["title"], "Скоро Сериал")
+        r = await self.client.get("/agent/seasonvar/soon",
+                                   headers={"X-Device-Token": "tok-2"})
+        self.assertEqual(r.status, 200)
+        d = await r.json()
+        self.assertTrue(d["ok"])
+        self.assertEqual(d["items"][0]["page_id"], 999010)
+        await ws.close()
+
+    async def test_agent_door_read_kinds_surface_service_errors(self):
+        self._fail_api()
+        for kind in ("updates", "search?q=x", "filters", "catalog",
+                     "card?url=https://seasonvar.ru/serial-1-x.html",
+                     "soon", "status"):
+            r = await self.client.get("/agent/seasonvar/" + kind,
+                                      headers={"X-Device-Token": "tok-2"})
+            self.assertEqual(r.status, 502, kind)
+            d = await r.json()
+            self.assertFalse(d["ok"], kind)
+            self.assertEqual(d["error"], "svc_dead", kind)
+
+    async def test_agent_door_top_passes_quality(self):
+        r = await self.client.get("/agent/seasonvar/top?period=week&quality=fhd",
+                                   headers={"X-Device-Token": "tok-2"})
+        self.assertEqual(r.status, 200)
+        top_calls = [c for c in self.api_calls if c[0] == "/api/top"]
+        self.assertEqual(top_calls[-1][1], {"period": "week", "quality": "fhd"})
+
+    async def _play_and_capture(self, play):
+        def api(path, params=None, timeout=30):
+            if path == "/api/play":
+                return {"ok": True, "play": play}
+            return fake_api(path, params, timeout)
+        p = patch.object(relay, "seasonvar_api", api)
+        p.start()
+        self.addCleanup(p.stop)
+        ws = await self._connect_agent("tv-2", "tok-2")
+        task = asyncio.create_task(self.client.post("/cmd", headers=self.key, json={
+            "device": "tv-2", "action": "seasonvar.play",
+            "args": {"url": "https://seasonvar.ru/serial-7216-x.html", "episode": 2}}))
+        msg = await asyncio.wait_for(ws.receive_json(), 5)
+        self.assertEqual(msg["action"], "media.play")
+        await ws.send_json({"id": msg["id"], "ok": True, "result": {"playing": True}})
+        r = await task
+        self.assertTrue((await r.json())["ok"])
+        await ws.close()
+        return msg["args"]
+
+    async def test_play_season_finale_is_not_series_finale(self):
+        args = await self._play_and_capture({
+            "file": "https://cdn.example/s1e2.mp4", "title": "2 серия",
+            "serial_title": "Декстер", "translation": "0",
+            "translation_label": "LostFilm", "subtitle": "https://cdn.example/s1e2.srt",
+            "episode_index": 2, "episodes_total": 2,
+            "season_number": 1, "seasons_total": 3, "session": "guest"})
+        self.assertNotIn("next_final", args)
+        self.assertTrue(args["next_season_final"])
+        self.assertEqual(args["translation_label"], "LostFilm")
+        self.assertEqual(args["subtitle"], "https://cdn.example/s1e2.srt")
+
+    async def test_play_series_finale_sets_next_final(self):
+        args = await self._play_and_capture({
+            "file": "https://cdn.example/s3e2.mp4", "title": "2 серия",
+            "serial_title": "Декстер", "translation": "0",
+            "episode_index": 2, "episodes_total": 2,
+            "season_number": 3, "seasons_total": 3, "session": "guest"})
+        self.assertTrue(args["next_final"])
+        self.assertNotIn("next_season_final", args)
+
+
+# ----------------------------------------------------------- 0.4.9 service
+class CacheAtomicWriteTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        p = patch.object(svc, "CACHE_DIR", self.dir)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_write_is_atomic_and_leaves_no_tmp_files(self):
+        svc.cached("atomic.json", 600, lambda: {"v": 1})
+        names = os.listdir(self.dir)
+        self.assertEqual(len(names), 1)
+        self.assertNotIn(".tmp-", names[0])
+        with open(os.path.join(self.dir, names[0]), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"v": 1})
+        # A second write replaces the content atomically.
+        os.remove(os.path.join(self.dir, names[0]))
+        svc.cached("atomic.json", 600, lambda: {"v": 2})
+        self.assertEqual(svc.cached("atomic.json", 600, lambda: {"v": 3}),
+                         {"v": 2})
+
+
+class StudioFromTitleTests(unittest.TestCase):
+    def test_studio_parsed_from_trailing_parens(self):
+        self.assertEqual(
+            svc._studio_from_title("Сериал (5 сезон), 3 серия (LostFilm)"),
+            "LostFilm")
+        self.assertEqual(
+            svc._studio_from_title("Сериал (1 сезон), 1 серия (Дубляжная)"),
+            "Дубляжная")
+
+    def test_no_studio_for_year_or_episode_tails(self):
+        self.assertIsNone(svc._studio_from_title("Сериал (2026)"))
+        self.assertIsNone(svc._studio_from_title("Сериал (5 сезон), 3 серия"))
+        self.assertIsNone(svc._studio_from_title("Сериал"))
+
+
+SOON_PAGE = """<html><body>
+<div class="pgs-search-wrap">
+<a href="/serial-999010-soon.html" class="pst"><img src="//cdn.svstat.net/oblojka/small/999010.jpg"></a>
+<div class="pgs-search-info"><a href="/serial-999010-soon.html">Скоро Сериал (2027)</a>
+Премьера <br><a href="/serial-999010-soon.html">Soon Serial</a>
+<span>Ориентировочная дата выхода: 01.01.2027</span>
+<p>Описание.</p></div>
+</div>
+</body></html>"""
+
+
+class GetSoonTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for target, value in (("CACHE_DIR", tmp.name),
+                              ("_meta_cache", _NoMeta())):
+            p = patch.object(svc, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_soon_items_carry_site_date_and_premiere(self):
+        with patch.object(svc, "fetch", lambda url, referer=None: SOON_PAGE):
+            items = svc.get_soon()
+        self.assertEqual(len(items), 1)
+        it = items[0]
+        self.assertEqual(it["page_id"], 999010)
+        self.assertEqual(it["title"], "Скоро Сериал (2027)")
+        self.assertEqual(it["title_en"], "Soon Serial")
+        self.assertEqual(it["date"],
+                         "Ориентировочная дата выхода: 01.01.2027")
+        self.assertTrue(it["premiere"])
+        self.assertEqual(it["poster"],
+                         "https://cdn.svstat.net/oblojka/999010.jpg")
+
+
+class CatalogQualityTests(unittest.TestCase):
+    def test_quality_flags_reach_the_site_filter_form(self):
+        captured = {}
+
+        class Resp:
+            def read(self):
+                return b'<a data-id="42" href="/serial-42-x.html">X</a>'
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        class Opener:
+            def open(self, req, timeout=None):
+                captured["data"] = req.data.decode()
+                return Resp()
+
+        with patch.object(svc, "_opener", Opener()):
+            out = svc._fetch_catalog_list("all", None, None, None,
+                                          "added", True, False, True)
+        self.assertEqual([i["page_id"] for i in out], [42])
+        self.assertIn("filter%5Bfhd%5D=1", captured["data"])
+        self.assertIn("filter%5Bsub%5D=1", captured["data"])
+        self.assertNotIn("filter%5Bhd%5D", captured["data"])
+
+    def test_top_quality_intersects_with_catalog_ids(self):
+        with patch.object(svc, "fetch", lambda url, referer=None: TOP_PAGE), \
+                patch.object(svc, "_fetch_catalog_list",
+                             lambda *a, **kw: [{"page_id": 999002}]):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            with patch.object(svc, "CACHE_DIR", tmp.name), \
+                    patch.object(svc, "_meta_cache", _NoMeta()):
+                items = svc.get_top("day", quality="fhd")
+        self.assertEqual([i["page_id"] for i in items], [999002])
+
+    def test_top_bad_quality(self):
+        with self.assertRaises(ValueError) as cm:
+            svc.get_top("day", quality="4k")
+        self.assertEqual(str(cm.exception), "bad_quality")
+
+
+class GetPlaySeasonTests(unittest.TestCase):
+    def test_play_reports_season_position(self):
+        seaslist = """
+<div class="pgs-seaslist">
+  <ul class="tabs-result"><li class="act">
+      <h2><a href="/serial-11111-test-1.html">Сериал Тестовый 1 сезон </a></h2>
+      <h2><a href="/serial-51864-test.html">Сериал Тестовый 2 сезон </a></h2>
+  </li></ul>
+</div>
+"""
+        page = SERIAL_PAGE.replace("</body></html>", seaslist + "</body></html>")
+        fake_fetch, _ = make_fake_fetch(page)
+        with patch.object(svc, "fetch", fake_fetch):
+            result = svc.get_play(SERIAL_URL, translation="0", episode=1)
+        self.assertEqual(result["season_number"], 2)
+        self.assertEqual(result["seasons_total"], 2)
+
+
+RESUME_PAGE = """<html><body>
+<div class="pgs-marks-el">
+<a href="/serial-777-x.html#rewind=754"><img src="//cdn.example/p.jpg"></a>
+<div class="pgs-marks-name">Сериал Семь</div>
+<div class="pgs-marks-current">11 из 12</div>
+</div>
+</body></html>"""
+
+
+class GetResumeRewindTests(unittest.TestCase):
+    def test_rewind_seconds_preserved(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.object(svc, "CACHE_DIR", tmp.name), \
+                patch.object(svc, "_logged_in", True), \
+                patch.object(svc, "fetch", lambda url, referer=None: RESUME_PAGE):
+            out = svc.get_resume()
+        self.assertEqual(len(out["items"]), 1)
+        self.assertEqual(out["items"][0]["rewind_seconds"], 754)
+        self.assertEqual(out["items"][0]["progress"], "11 из 12")
 
 
 if __name__ == "__main__":

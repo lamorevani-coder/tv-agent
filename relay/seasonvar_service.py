@@ -10,7 +10,9 @@ Android module renders:
 
   GET /api/updates            -> today's updates (RSS, cached)
   GET /api/search?q=<text>    -> [{id, title, url, poster}]
-  GET /api/top?period=day|week|month -> site top, same item shape
+  GET /api/top?period=day|week|month[&quality=fhd|hd|subs] -> site top
+  GET /api/soon               -> «Скоро на сайте» (/?mode=soon), 0.4.9
+  GET /api/catalog?...[&fhd=1&hd=1&subs=1] -> quality filters, 0.4.9
   GET /api/card?url=..[&page_id=..] -> serial card + serialinfo meta, flat
   GET /api/cardmeta?ids=1,2,.. -> ready-cache meta map (enqueues the rest)
   GET /api/serial/<page-id>   -> card: meta + translations + episodes
@@ -53,6 +55,7 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -79,6 +82,12 @@ _cj = CookieJar()
 _opener = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(_cj))
 _opener.addheaders = [("User-Agent", UA)]
+# The cookie jar and opener are shared by every handler thread
+# (ThreadingHTTPServer) and cookie mutation during concurrent opens
+# is not thread-safe, so all site access serializes on this lock
+# (0.4.9). Throughput is fine: most answers are cache hits and the
+# site itself is the bottleneck.
+_FETCH_LOCK = threading.Lock()
 _logged_in = False
 _premium_until = None  # set only when a Premium date is actually seen
 
@@ -131,8 +140,9 @@ def fetch(url, referer=None):
     req = urllib.request.Request(url)
     if referer:
         req.add_header("Referer", referer)
-    with _opener.open(req, timeout=25) as r:
-        return r.read().decode("utf-8", "replace")
+    with _FETCH_LOCK:
+        with _opener.open(req, timeout=25) as r:
+            return r.read().decode("utf-8", "replace")
 
 
 # ------------------------------------------------------------- card meta
@@ -216,23 +226,50 @@ def cached(key, ttl, producer):
         except Exception:
             pass  # corrupt/truncated entry is a cache miss, not an error
     data = producer()
-    with open(path, "w", encoding="utf-8") as f:
+    # Atomic write (0.4.9): a concurrent reader that opened the file
+    # mid-write used to parse truncated JSON; tmp file in the same
+    # directory + os.replace makes the swap atomic.
+    tmp = "%s.tmp-%d-%d" % (path, os.getpid(), threading.get_ident())
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
     return data
 
 
 # ---------------------------------------------------------------- updates
+def _studio_from_title(title):
+    """Voice studio from an RSS update title (0.4.9): the site's
+    update titles end with the studio in parentheses, e.g.
+    «… (3 серия) (LostFilm)». Conservative: only the LAST
+    parenthesised group qualifies, and never a year, a season or an
+    episode marker — anything else stays unknown (no badge)."""
+    groups = re.findall(r"\(([^()]*)\)\s*$", title or "")
+    if not groups:
+        return None
+    g = groups[-1].strip()
+    if not g or re.fullmatch(r"\d{4}", g):
+        return None
+    if "сери" in g or "сезон" in g:
+        return None
+    return g
+
+
 def get_updates(limit=60):
     def produce():
         xml = fetch(BASE + "/rss.php")
         root = ET.fromstring(xml)
         out = []
         for item in root.iter("item"):
-            out.append({
-                "title": (item.findtext("title") or "").strip(),
+            title = (item.findtext("title") or "").strip()
+            entry = {
+                "title": title,
                 "url": (item.findtext("link") or "").strip(),
                 "date": (item.findtext("pubDate") or "").strip(),
-            })
+            }
+            studio = _studio_from_title(title)
+            if studio:
+                entry["studio"] = studio
+            out.append(entry)
             if len(out) >= limit:
                 break
         return out
@@ -328,15 +365,67 @@ def _canonical_poster(poster, page_id):
     return poster
 
 
-def get_top(period="day"):
+def _quality_id_set(quality):
+    """Page ids matching one quality flag, from the site's own
+    catalog filter (0.4.9). The top page carries no per-item quality
+    marks in its HTML — its fhdTop/hdTop/subTop checkboxes filter in
+    the browser — so the service intersects the top list with the
+    catalog's filtered id set instead of inventing marks."""
+    flag = {"fhd": (True, False, False), "hd": (False, True, False),
+            "subs": (False, False, True)}[quality]
+    items = cached("catalogq_%s.json" % quality, CACHE_TTL,
+                   lambda: _fetch_catalog_list("all", None, None, None,
+                                               "added", *flag))
+    return {it["page_id"] for it in items}
+
+
+def get_top(period="day", quality=None):
     if period not in TOP_PERIODS:
         raise ValueError("bad_period")
+    if quality is not None and quality not in ("fhd", "hd", "subs"):
+        raise ValueError("bad_quality")
 
     def produce():
         html = fetch(BASE + "/?mode=top&period=%d" % TOP_PERIODS[period])
         return _parse_search_wrap(html)
 
     items = cached("top_" + period + ".json", CACHE_TTL, produce)
+    if quality:
+        ids = _quality_id_set(quality)
+        items = [it for it in items if it.get("page_id") in ids]
+    return [_with_meta(item, source_wins=True) for item in items]
+
+
+# ------------------------------------------------------------------ soon
+def get_soon():
+    """«Скоро на сайте» (/?mode=soon), the site's own upcoming list
+    (0.4.9). Same .pgs-search-wrap markup as search/top; the info
+    block additionally carries the original title, an optional
+    «Премьера» marker and «Ориентировочная дата выхода: DD.MM.YYYY».
+    Dates are the site's own estimates — passed through verbatim."""
+    def produce():
+        html = fetch(BASE + "/?mode=soon")
+        out = []
+        for href, pid, img, info in re.findall(
+                r'<a href="(/serial-(\d+)-[^"]+\.html)" class="pst">\s*'
+                r'<img src="([^"]*)"[^>]*>\s*</a>\s*'
+                r'<div class="pgs-search-info">(.*?)</div>', html, re.S):
+            pid = int(pid)
+            links = re.findall(r'<a href="[^"]+">([^<]+)</a>', info)
+            date = re.search(r"Ориентировочная дата выхода:\s*([\d.]+)", info)
+            out.append({
+                "page_id": pid,
+                "title": links[0].strip() if links else "",
+                "title_en": links[1].strip() if len(links) > 1 else None,
+                "url": BASE + href,
+                "poster": _canonical_poster(img, pid),
+                "date": ("Ориентировочная дата выхода: " + date.group(1))
+                        if date else None,
+                "premiere": "Премьера" in info,
+            })
+        return out
+
+    items = cached("soon.json", CACHE_TTL, produce)
     return [_with_meta(item, source_wins=True) for item in items]
 
 
@@ -398,8 +487,15 @@ def get_filters():
     }
 
 
-def _fetch_catalog_list(origin, country, genre, year, sort):
-    """One full filtered list from the site's own filter endpoint."""
+def _fetch_catalog_list(origin, country, genre, year, sort,
+                        fhd=False, hd=False, subs=False):
+    """One full filtered list from the site's own filter endpoint.
+
+    Quality flags (0.4.9): the home-page checkboxes data-filter
+    fhd/hd/sub map to POST fields filter[fhd]/filter[hd]/filter[sub]
+    — verified empirically from the service container 2026-12-30:
+    base count 34270, filter[fhd]=1 -> 2430 (the home counter for
+    FullHD exactly), filter[hd]=1 -> 10295, filter[sub]=1 -> 2877."""
     form = [("filter[only]", ORIGINS[origin][0])]
     if country:
         form.append(("filter[quotC][]", country))
@@ -407,12 +503,19 @@ def _fetch_catalog_list(origin, country, genre, year, sort):
         form.append(("filter[quotG][]", str(genre)))
     if year:
         form.append(("filter[quotY][]", str(year)))
+    if fhd:
+        form.append(("filter[fhd]", "1"))
+    if hd:
+        form.append(("filter[hd]", "1"))
+    if subs:
+        form.append(("filter[sub]", "1"))
     form.append(("filter[sortTo][]", SORTS[sort][0]))
     data = urllib.parse.urlencode(form).encode()
     req = urllib.request.Request(BASE + "/index.php", data=data)
     req.add_header("Referer", BASE + "/")
-    with _opener.open(req, timeout=60) as r:
-        html = r.read().decode("utf-8", "replace")
+    with _FETCH_LOCK:
+        with _opener.open(req, timeout=60) as r:
+            html = r.read().decode("utf-8", "replace")
     out, seen = [], set()
     for pid, href, title in re.findall(
             r'<a data-id="(\d+)" href="(/serial-[^"]+\.html)"[^>]*>\s*([^<]+?)\s*</a>',
@@ -431,7 +534,7 @@ def _fetch_catalog_list(origin, country, genre, year, sort):
 
 
 def get_catalog(origin="all", country=None, genre=None, year=None,
-                sort="added", page=1):
+                sort="added", page=1, fhd=False, hd=False, subs=False):
     if origin not in ORIGINS:
         raise ValueError("bad_origin")
     if sort not in SORTS:
@@ -450,10 +553,12 @@ def get_catalog(origin="all", country=None, genre=None, year=None,
             year = int(year)
         except (TypeError, ValueError):
             raise ValueError("bad_year")
-    key = "catalog_%s_%s_%s_%s_%s.json" % (
-        origin, country or "-", genre or "-", year or "-", sort)
+    qkey = "".join(c for c, on in (("f", fhd), ("h", hd), ("s", subs)) if on)
+    key = "catalog_%s_%s_%s_%s_%s_%s.json" % (
+        origin, country or "-", genre or "-", year or "-", sort,
+        qkey or "-")
     items = cached(key, CACHE_TTL, lambda: _fetch_catalog_list(
-        origin, country, genre, year, sort))
+        origin, country, genre, year, sort, fhd, hd, subs))
     total = len(items)
     pages = max(1, (total + CATALOG_PER_PAGE - 1) // CATALOG_PER_PAGE)
     try:
@@ -467,6 +572,7 @@ def get_catalog(origin="all", country=None, genre=None, year=None,
         "per_page": CATALOG_PER_PAGE,
         "origin": origin, "country": country, "genre": genre,
         "year": year, "sort": sort,
+        "fhd": bool(fhd), "hd": bool(hd), "subs": bool(subs),
         "items": [_with_meta(item) for item in items[lo:lo + CATALOG_PER_PAGE]],
     }
 
@@ -852,6 +958,13 @@ def get_play(url, translation=None, episode=None):
         "translation": chosen.get("key"),
         "translation_label": chosen.get("label"),
         "serial_title": card.get("title"),
+        # Season position (0.4.9): the relay distinguishes a season
+        # finale from the series finale for the player's end panel;
+        # without these the panel claimed "last episode" at every
+        # season boundary.
+        "season_number": card.get("season_number"),
+        "seasons_total": (len(card.get("season_pages") or [])
+                          if card.get("season_pages") else None),
         "session": session_state(),
     }
 
@@ -882,6 +995,12 @@ def get_resume():
                 continue
             seen.add(url)
             item = {"title": nm.group(1).strip(), "url": url}
+            # The site encodes the resume point in the entry href
+            # (#rewind=<seconds>); the old regex cut the fragment
+            # off and the position was lost (0.4.9).
+            rw = re.search(r"#rewind=(\d+)", block)
+            if rw:
+                item["rewind_seconds"] = int(rw.group(1))
             cm = re.search(r'pgs-marks-current"[^>]*>(.*?)</div>', block, re.S)
             if cm:
                 item["progress"] = re.sub(
@@ -916,12 +1035,19 @@ class Handler(BaseHTTPRequestHandler):
                     genre=(qs.get("genre") or [None])[0],
                     year=(qs.get("year") or [None])[0],
                     sort=(qs.get("sort") or ["added"])[0],
-                    page=(qs.get("page") or ["1"])[0])
+                    page=(qs.get("page") or ["1"])[0],
+                    fhd=(qs.get("fhd") or [""])[0] == "1",
+                    hd=(qs.get("hd") or [""])[0] == "1",
+                    subs=(qs.get("subs") or [""])[0] == "1")
                 self._json({"ok": True, "catalog": cat})
             elif u.path == "/api/top":
                 period = (qs.get("period") or ["day"])[0]
+                quality = (qs.get("quality") or [None])[0]
                 self._json({"ok": True, "period": period,
-                            "items": get_top(period)})
+                            "quality": quality,
+                            "items": get_top(period, quality)})
+            elif u.path == "/api/soon":
+                self._json({"ok": True, "items": get_soon()})
             elif u.path == "/api/search":
                 q = (qs.get("q") or [""])[0]
                 if not q:

@@ -62,6 +62,8 @@ public class CardScreen extends LinearLayout {
     private final ImageView posterView;
     private final TextView watchButton;
     private final TextView favoriteButton;
+    private final TextView wantButton;
+    private final TextView blacklistButton;
     private final ScrollView rightScroll;
     private final TextView titleView;
     private final TextView originalView;
@@ -101,8 +103,12 @@ public class CardScreen extends LinearLayout {
      *  translation key to preselect, null = the stored preference. */
     private int deepEpisode = 0;
     private String deepTranslationKey;
-    /** True between buildEpisodes arming the deep focus and its post
-     *  running; render()'s focusEntry must not override it. */
+    /** Armed SYNCHRONOUSLY by buildEpisodes when it posts the
+     *  deep-link focus; consumed (cleared) by render()'s own post,
+     *  which runs after it. 0.4.7 cleared the flag inside the deep
+     *  post itself, so by the time render()'s post checked it the
+     *  flag was already down and focusEntry() still ran — the deep
+     *  link landed on «Смотреть» instead of the episode (0.4.9 fix). */
     private boolean deepFocusArmed;
 
     public CardScreen(Context ctx, ScreenHost host, String url) {
@@ -169,6 +175,18 @@ public class CardScreen extends LinearLayout {
                 Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
         favLp.topMargin = Theme.dp(ctx, 10);
         left.addView(favoriteButton, favLp);
+        // Local lists (0.4.9): «Хочу посмотреть» / «Чёрный список» —
+        // device-only state in LocalStore, like My Series.
+        wantButton = actionButton("Хочу посмотреть", v -> toggleWant());
+        LayoutParams wantLp = new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
+        wantLp.topMargin = Theme.dp(ctx, 10);
+        left.addView(wantButton, wantLp);
+        blacklistButton = actionButton("В чёрный список", v -> toggleBlacklist());
+        LayoutParams blLp = new LayoutParams(
+                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
+        blLp.topMargin = Theme.dp(ctx, 10);
+        left.addView(blacklistButton, blLp);
         content.addView(left, new LayoutParams(
                 Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), LayoutParams.WRAP_CONTENT));
 
@@ -462,6 +480,10 @@ public class CardScreen extends LinearLayout {
 
         favoriteButton.setText(LocalStore.isFavorite(getContext(), url)
                 ? "Убрать из моих сериалов" : "В мои сериалы");
+        wantButton.setText(LocalStore.isWanted(getContext(), url)
+                ? "Убрать из «Хочу посмотреть»" : "Хочу посмотреть");
+        blacklistButton.setText(LocalStore.isBlacklisted(getContext(), url)
+                ? "Убрать из чёрного списка" : "В чёрный список");
 
         serialId = data.optInt("serial_id", 0);
         buildSeasons(data);
@@ -472,7 +494,10 @@ public class CardScreen extends LinearLayout {
         retryButton.setVisibility(GONE);
         content.setVisibility(VISIBLE);
         post(() -> {
-            if (deepFocusArmed) return; // buildEpisodes owns this landing
+            if (deepFocusArmed) {
+                deepFocusArmed = false; // consumed here, not by the deep post
+                return; // buildEpisodes owns this landing
+            }
             if (seasonFocusArmed) {
                 seasonFocusArmed = false;
                 focusSelectedSeasonChip();
@@ -959,16 +984,20 @@ public class CardScreen extends LinearLayout {
         }
         // Deep link (0.4.7): land focus on the requested episode once,
         // then forget it — a later translation switch rebuilds the
-        // grid and must not yank focus back.
+        // grid and must not yank focus back. The flag is armed here,
+        // synchronously, and cleared by render()'s post (which is
+        // queued after this one) — clearing it in this post was the
+        // 0.4.7 race fixed in 0.4.9.
         if (deepTarget != null) {
             deepEpisode = 0;
             deepFocusArmed = true;
             final View target = deepTarget;
             post(() -> {
-                deepFocusArmed = false;
                 target.requestFocus();
                 scrollToChild(target);
             });
+        } else if (deepEpisode <= 0) {
+            deepFocusArmed = false;
         }
     }
 
@@ -1054,6 +1083,39 @@ public class CardScreen extends LinearLayout {
         favoriteButton.setText(now ? "Убрать из моих сериалов" : "В мои сериалы");
     }
 
+    /** This card as a LocalStore list entry (url/title/poster/page_id). */
+    private JSONObject asListEntry() {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("url", url);
+            o.put("title", serialTitle);
+            if (posterUrl != null) o.put("poster", posterUrl);
+            if (pageId > 0) o.put("page_id", pageId);
+        } catch (Exception ignored) { }
+        return o;
+    }
+
+    private void toggleWant() {
+        if (LocalStore.isWanted(getContext(), url)) {
+            LocalStore.removeFromWant(getContext(), url);
+            wantButton.setText("Хочу посмотреть");
+        } else {
+            LocalStore.addToWant(getContext(), asListEntry());
+            wantButton.setText("Убрать из «Хочу посмотреть»");
+        }
+    }
+
+    private void toggleBlacklist() {
+        if (LocalStore.isBlacklisted(getContext(), url)) {
+            LocalStore.removeFromBlacklist(getContext(), url);
+            blacklistButton.setText("В чёрный список");
+        } else {
+            LocalStore.addToBlacklist(getContext(), asListEntry());
+            blacklistButton.setText("Убрать из чёрного списка");
+            host.toast("Сериал скрыт из списков");
+        }
+    }
+
     /** The current client's playEpisode (SeasonvarActivity), mechanics
      *  unchanged: MediaModule.canPlay gate with the same honest toast,
      *  progress written before the start, PlayerActivity launched with
@@ -1076,19 +1138,32 @@ public class CardScreen extends LinearLayout {
         source.setText("…");
         host.io().execute(() -> {
             String file = "";
+            String playLabel = "";
+            String playSub = "";
             try {
                 JSONObject resp = SeasonvarClient.get(getContext(), "play",
                         "?url=" + URLEncoder.encode(url, "UTF-8")
                                 + "&translation=" + URLEncoder.encode(translationKey, "UTF-8")
                                 + "&episode=" + (index + 1));
                 JSONObject play = resp.optJSONObject("play");
-                if (play != null) file = play.optString("file", "");
+                if (play != null) {
+                    file = play.optString("file", "");
+                    playLabel = SeasonvarClient.str(play, "translation_label");
+                    playSub = SeasonvarClient.str(play, "subtitle");
+                }
                 if (file.isEmpty()) file = resp.optString("file", "");
             } catch (Exception ignored) {
                 // No fresh resolve: fall through to the card's own file.
             }
             if (file.isEmpty()) file = ep.optString("file", "");
             final String resolved = file;
+            // OSD facts (0.4.9): the resolve reply wins; the card's
+            // own translation label / episode subtitle are the
+            // fallback — via str(), never optString (JSON null trap).
+            final String voiceLabel = !playLabel.isEmpty() ? playLabel
+                    : SeasonvarClient.str(tr, "label");
+            final String subtitleRef = !playSub.isEmpty() ? playSub
+                    : SeasonvarClient.str(ep, "subtitle");
             host.post(() -> {
                 source.setEnabled(true);
                 source.setText(restoreText);
@@ -1110,6 +1185,8 @@ public class CardScreen extends LinearLayout {
                 Intent playIntent = new Intent(getContext(), PlayerActivity.class)
                         .putExtra("url", resolved)
                         .putExtra("title", serialTitle + " — " + episodeTitle)
+                        .putExtra("translation_label", voiceLabel)
+                        .putExtra("subtitle", subtitleRef)
                         .putExtra("start_position_ms", startPos)
                         .putExtra("progress_key", PlayerProgressStore.seasonvarKey(
                                 url, translationKey, index + 1))
@@ -1127,6 +1204,7 @@ public class CardScreen extends LinearLayout {
                 java.util.ArrayList<String> nResolve = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nTitles = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nKeys = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nSubs = new java.util.ArrayList<>();
                 if (all != null) {
                     for (int j = index + 1; j < all.length(); j++) {
                         JSONObject nep = all.optJSONObject(j);
@@ -1140,6 +1218,8 @@ public class CardScreen extends LinearLayout {
                                 + (nep == null ? "" : nep.optString("title", "")));
                         nKeys.add(PlayerProgressStore.seasonvarKey(
                                 url, translationKey, j + 1));
+                        nSubs.add(nep == null ? ""
+                                : SeasonvarClient.str(nep, "subtitle"));
                     }
                 }
                 boolean reachesLast = all != null
@@ -1149,8 +1229,17 @@ public class CardScreen extends LinearLayout {
                     playIntent.putStringArrayListExtra("next_resolve_urls", nResolve);
                     playIntent.putStringArrayListExtra("next_titles", nTitles);
                     playIntent.putStringArrayListExtra("next_keys", nKeys);
+                    playIntent.putStringArrayListExtra("next_subtitles", nSubs);
                 }
-                playIntent.putExtra("next_final", reachesLast);
+                // Finale honesty (0.4.9): reaching the season's last
+                // episode is a SERIES finale only on the serial's
+                // last season page (or when there is just one).
+                boolean lastSeasonPage = seasonPages == null
+                        || seasonPages.length() <= 1
+                        || seasonIndex == seasonPages.length() - 1;
+                playIntent.putExtra("next_final", reachesLast && lastSeasonPage);
+                playIntent.putExtra("next_season_final",
+                        reachesLast && !lastSeasonPage);
                 getContext().startActivity(playIntent);
             });
         });

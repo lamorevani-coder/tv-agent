@@ -98,6 +98,25 @@ public final class SeasonvarModule implements TvModule {
         LocalStore.removeFromMySeries(ctx, url);
     }
 
+    /** True when this season page is the serial's LAST season (or
+     *  the serial has no season list at all — a single-season page):
+     *  only then is the season's last episode also the series finale.
+     *  Reads the season_pages/season_number the service puts on the
+     *  serial card (0.4.8). */
+    private static boolean isLastSeasonPage(JSONObject serial) {
+        if (serial == null) return true;
+        JSONArray pages = serial.optJSONArray("season_pages");
+        if (pages == null || pages.length() <= 1) return true;
+        int number = serial.optInt("season_number", 0);
+        if (number <= 0) return false; // unknown page: do not claim finale
+        int max = 0;
+        for (int i = 0; i < pages.length(); i++) {
+            JSONObject p = pages.optJSONObject(i);
+            if (p != null) max = Math.max(max, p.optInt("season", 0));
+        }
+        return max > 0 && number >= max;
+    }
+
     @Override public JSONObject handle(String action, JSONObject args) throws Exception {
         switch (action) {
             case "seasonvar.enable":
@@ -132,6 +151,10 @@ public final class SeasonvarModule implements TvModule {
             }
             case "seasonvar.updates": {
                 JSONObject svc = SeasonvarClient.updates(app);
+                return new JSONObject().put("items", svc.optJSONArray("items"));
+            }
+            case "seasonvar.soon": {
+                JSONObject svc = SeasonvarClient.soon(app);
                 return new JSONObject().put("items", svc.optJSONArray("items"));
             }
             case "seasonvar.search": {
@@ -169,7 +192,12 @@ public final class SeasonvarModule implements TvModule {
                     throw new Exception("module_error: no_episodes");
                 int idx = Math.min(Math.max(wantEp, 1), episodes.length()) - 1;
                 JSONObject ep = episodes.getJSONObject(idx);
-                String file = ep.optString("file", "");
+                // Payload strings go through SeasonvarClient.str
+                // (0.4.9, DeepSeek audit #1): a direct optString turns
+                // a JSON null into the literal string "null", which
+                // passed the isEmpty() check below and reached the
+                // player as the stream URL.
+                String file = SeasonvarClient.str(ep, "file");
                 if (file.isEmpty()) throw new Exception("module_error: episode_file_unresolved");
                 if (!MediaModule.canPlay(app)) throw new Exception("module_error: media_disabled");
                 String trKey = tr.optString("key", "0");
@@ -177,12 +205,14 @@ public final class SeasonvarModule implements TvModule {
                 // saved position minus 5 s, player records progress.
                 long saved = LocalStore.getResumePositionMs(app, url, trKey, idx + 1);
                 long startPos = saved > 0 ? Math.max(0, saved - 5000) : 0;
-                saveResume(app, url, serial.optString("title", ""),
-                        ep.optString("title", ""), idx + 1, trKey);
+                saveResume(app, url, SeasonvarClient.str(serial, "title"),
+                        SeasonvarClient.str(ep, "title"), idx + 1, trKey);
                 Intent playIntent = new Intent(app, PlayerActivity.class)
                         .putExtra("url", file)
-                        .putExtra("title", serial.optString("title", "")
-                                + " — " + ep.optString("title", ""))
+                        .putExtra("title", SeasonvarClient.str(serial, "title")
+                                + " — " + SeasonvarClient.str(ep, "title"))
+                        .putExtra("translation_label", SeasonvarClient.str(tr, "label"))
+                        .putExtra("subtitle", SeasonvarClient.str(ep, "subtitle"))
                         .putExtra("start_position_ms", startPos)
                         .putExtra("progress_key", org.tvagent.PlayerProgressStore
                                 .seasonvarKey(url, trKey, idx + 1))
@@ -191,23 +221,32 @@ public final class SeasonvarModule implements TvModule {
                 java.util.ArrayList<String> nUrls = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nTitles = new java.util.ArrayList<>();
                 java.util.ArrayList<String> nKeys = new java.util.ArrayList<>();
+                java.util.ArrayList<String> nSubs = new java.util.ArrayList<>();
                 for (int j = idx + 1; j < episodes.length(); j++) {
                     JSONObject nep = episodes.optJSONObject(j);
-                    String nf = nep == null ? "" : nep.optString("file", "");
+                    String nf = nep == null ? "" : SeasonvarClient.str(nep, "file");
                     if (nf.isEmpty()) break;
                     nUrls.add(nf);
-                    nTitles.add(serial.optString("title", "") + " — "
-                            + nep.optString("title", ""));
+                    nTitles.add(SeasonvarClient.str(serial, "title") + " — "
+                            + SeasonvarClient.str(nep, "title"));
                     nKeys.add(org.tvagent.PlayerProgressStore
                             .seasonvarKey(url, trKey, j + 1));
+                    nSubs.add(nep == null ? "" : SeasonvarClient.str(nep, "subtitle"));
                 }
                 if (!nUrls.isEmpty()) {
                     playIntent.putStringArrayListExtra("next_urls", nUrls);
                     playIntent.putStringArrayListExtra("next_titles", nTitles);
                     playIntent.putStringArrayListExtra("next_keys", nKeys);
+                    playIntent.putStringArrayListExtra("next_subtitles", nSubs);
                 }
-                playIntent.putExtra("next_final",
-                        idx + 1 + nUrls.size() == episodes.length());
+                // Season vs series finale (0.4.9, DeepSeek audit #7):
+                // exhausting THIS season's page is only the season
+                // finale; "next_final" is reserved for the serial's
+                // own last episode (this page is the last season).
+                boolean seasonFinal = idx + 1 + nUrls.size() == episodes.length();
+                boolean seriesFinal = seasonFinal && isLastSeasonPage(serial);
+                playIntent.putExtra("next_final", seriesFinal);
+                playIntent.putExtra("next_season_final", seasonFinal && !seriesFinal);
                 app.startActivity(playIntent);
                 return new JSONObject().put("playing", true)
                         .put("episode", idx + 1)

@@ -116,7 +116,23 @@ public final class SeasonvarClient {
      *  -> {"items": [...]} in the site's own order, same item shape
      *  as search. */
     public static JSONObject top(Context ctx, String period) throws Exception {
-        return get(ctx, "top", "?period=" + enc(period == null ? "day" : period));
+        return top(ctx, period, null);
+    }
+
+    /** Top with a quality cut (0.4.9): quality "fhd" | "hd" | "subs"
+     *  (the site's own top checkboxes) or null for the full list. */
+    public static JSONObject top(Context ctx, String period, String quality)
+            throws Exception {
+        String q = "?period=" + enc(period == null ? "day" : period);
+        if (quality != null && !quality.isEmpty())
+            q += "&quality=" + enc(quality);
+        return get(ctx, "top", q);
+    }
+
+    /** «Скоро на сайте» (0.4.9): the site's upcoming list with its own
+     *  approximate dates -> {"items": [...]}. */
+    public static JSONObject soon(Context ctx) throws Exception {
+        return get(ctx, "soon", null);
     }
 
     /** Full relay URL of the play door for ONE episode (0.4.7): the
@@ -151,12 +167,26 @@ public final class SeasonvarClient {
     public static JSONObject catalog(Context ctx, String origin, String country,
                                      Integer genre, Integer year, String sort,
                                      int page) throws Exception {
+        return catalog(ctx, origin, country, genre, year, sort, page,
+                false, false, false);
+    }
+
+    /** Catalog with the site's quality checkboxes (0.4.9): FullHD,
+     *  HD, subtitles — the home filter's own filter[fhd]/filter[hd]/
+     *  filter[sub] fields, applied server-side by the service. */
+    public static JSONObject catalog(Context ctx, String origin, String country,
+                                     Integer genre, Integer year, String sort,
+                                     int page, boolean fhd, boolean hd,
+                                     boolean subs) throws Exception {
         StringBuilder q = new StringBuilder("?");
         if (origin != null && !origin.isEmpty()) q.append("origin=").append(enc(origin)).append("&");
         if (country != null && !country.isEmpty()) q.append("country=").append(enc(country)).append("&");
         if (genre != null) q.append("genre=").append(genre).append("&");
         if (year != null) q.append("year=").append(year).append("&");
         if (sort != null && !sort.isEmpty()) q.append("sort=").append(enc(sort)).append("&");
+        if (fhd) q.append("fhd=1&");
+        if (hd) q.append("hd=1&");
+        if (subs) q.append("subs=1&");
         q.append("page=").append(page);
         return get(ctx, "catalog", q.toString());
     }

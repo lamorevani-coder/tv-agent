@@ -159,6 +159,7 @@ public class MyUpdatesScreen extends LinearLayout {
             int pid = item.optInt("page_id", 0);
             String url = item.optString("url", "");
             if (!((pid > 0 && myIds.contains(pid)) || myUrls.contains(url))) continue;
+            if (LocalStore.isBlacklisted(ctx, url)) continue; // 0.4.9
             String key = pid > 0 ? "id:" + pid : "url:" + url;
             Group g = byKey.get(key);
             if (g == null) {
@@ -173,9 +174,24 @@ public class MyUpdatesScreen extends LinearLayout {
                 g.latestEpisode = episodeFromTitle(item.optString("title", ""));
                 byKey.put(key, g);
                 groups.add(g);
+            } else {
+                // The feed is newest-first, so the first entry names
+                // the latest episode; only fill gaps from later
+                // entries when the first one named nothing (0.4.9).
+                if (g.latestEpisode <= 0)
+                    g.latestEpisode = episodeFromTitle(item.optString("title", ""));
+                if (g.latestSeason <= 0)
+                    g.latestSeason = seasonFromTitle(item.optString("title", ""));
             }
             g.count++;
         }
+
+        // Index alignment (0.4.9, DeepSeek finding): FocusGrid drops
+        // tiles whose title is empty, so a group with an empty tile
+        // title must leave `groups` too — otherwise grid indices and
+        // groups[] shift apart and a click/focus line opens the
+        // WRONG serial.
+        groups.removeIf(g -> SeasonvarClient.str(g.tile, "title").isEmpty());
 
         JSONArray tiles = new JSONArray();
         for (Group g : groups) tiles.put(g.tile);

@@ -37,7 +37,7 @@ import java.util.concurrent.Executors;
  *  nothing but the service status for the header. */
 public final class SeasonvarActivity extends Activity implements ScreenHost {
 
-    private enum Kind { HOME, CATALOG, SEARCH, MY_SERIES, MY_UPDATES, TOP, CARD }
+    private enum Kind { HOME, CATALOG, SEARCH, MY_SERIES, MY_UPDATES, TOP, SOON, CARD }
 
     private static final class Entry {
         final Kind kind;
@@ -200,6 +200,11 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     @Override public void goTop() {
         if (!popTo(Kind.TOP))
             push(Kind.TOP, new TopScreen(this, this));
+    }
+
+    @Override public void goSoon() {
+        if (!popTo(Kind.SOON))
+            push(Kind.SOON, new SoonScreen(this, this));
     }
 
     @Override public void toast(String text) {

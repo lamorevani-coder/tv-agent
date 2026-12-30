@@ -48,10 +48,14 @@ public class HomeScreen extends LinearLayout {
     private final LinearLayout continueSection;
     private final LinearLayout updatesSection;
     private final LinearLayout mySection;
+    private final LinearLayout wantSection;
     private final List<View> chips = new ArrayList<>();
     private final List<FocusGrid> shelves = new ArrayList<>();
     private final FocusLine focusLine;
     private FocusGrid updatesShelf;
+    private FocusGrid continueShelf;
+    private FocusGrid myShelf;
+    private FocusGrid wantShelf;
     private int lastChip = 0;
     private int updatesGeneration = 0;
 
@@ -89,6 +93,7 @@ public class HomeScreen extends LinearLayout {
         addChip(chipRow, "Мои сериалы", host::goMySeries);
         addChip(chipRow, "Мои обновления", host::goMyUpdates);
         addChip(chipRow, "Топ", host::goTop);
+        addChip(chipRow, "Скоро", host::goSoon);
         addChip(chipRow, "Обновления", this::focusUpdates);
         chipStrip.addView(chipRow, new HorizontalScrollView.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT));
@@ -112,9 +117,11 @@ public class HomeScreen extends LinearLayout {
         continueSection = section(ctx);
         updatesSection = section(ctx);
         mySection = section(ctx);
+        wantSection = section(ctx);
         body.addView(continueSection);
         body.addView(updatesSection);
         body.addView(mySection);
+        body.addView(wantSection);
         scroller.addView(body, new ScrollView.LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         addView(scroller, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
@@ -141,12 +148,18 @@ public class HomeScreen extends LinearLayout {
 
         shelves.clear();
         updatesShelf = null;
+        continueShelf = null;
+        myShelf = null;
+        wantShelf = null;
         fillShelf(continueSection, "Продолжить просмотр",
                 LocalStore.getAllProgress(ctx),
                 "Продолжить пока нечего — откройте сериал из каталога.");
         fillShelf(mySection, "Мои сериалы",
                 LocalStore.getMySeries(ctx),
                 "«Мои сериалы» пусты — удерживайте OK на плитке, чтобы добавить.");
+        fillShelf(wantSection, "Хочу посмотреть",
+                LocalStore.getWant(ctx),
+                "«Хочу посмотреть» пусто — удерживайте OK на плитке, чтобы добавить.");
         loadUpdates();
         post(this::focusEntry);
     }
@@ -170,14 +183,19 @@ public class HomeScreen extends LinearLayout {
                     showShelfHint(updatesSection, "Обновления не загрузились.");
                     return;
                 }
-                // Local shelves were registered in refresh(); updates sit
-                // between them, so rebuild order: continue, updates, mine.
-                FocusGrid mine = shelves.isEmpty() ? null : shelves.get(shelves.size() - 1);
-                boolean hadMine = mine != null && mySection.getChildCount() > 1;
-                if (hadMine) shelves.remove(shelves.size() - 1);
-                fillShelf(updatesSection, "Обновления сегодня", result,
+                // The updates shelf loads async, after the local
+                // shelves registered in refresh(); rebuild the shelf
+                // order to the visual one (continue, updates, mine,
+                // want) from the per-section fields (0.4.9: 0.4.8
+                // assumed exactly one local shelf).
+                fillShelf(updatesSection, "Обновления сегодня",
+                        LocalStore.withoutBlacklisted(getContext(), result),
                         "Сегодня пока без обновлений.");
-                if (hadMine) shelves.add(mine);
+                shelves.clear();
+                if (continueShelf != null) shelves.add(continueShelf);
+                if (updatesShelf != null) shelves.add(updatesShelf);
+                if (myShelf != null) shelves.add(myShelf);
+                if (wantShelf != null) shelves.add(wantShelf);
             });
         });
     }
@@ -233,6 +251,9 @@ public class HomeScreen extends LinearLayout {
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         shelves.add(shelf);
         if (section == updatesSection) updatesShelf = shelf;
+        else if (section == continueSection) continueShelf = shelf;
+        else if (section == mySection) myShelf = shelf;
+        else if (section == wantSection) wantShelf = shelf;
     }
 
     private void showShelfHint(LinearLayout section, String text) {
