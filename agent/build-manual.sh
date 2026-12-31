@@ -20,8 +20,8 @@ public final class BuildConfig {
     public static final boolean DEBUG = true;
     public static final String APPLICATION_ID = "org.tvagent";
     public static final String BUILD_TYPE = "debug";
-    public static final int VERSION_CODE = 47;
-    public static final String VERSION_NAME = "0.4.7";
+    public static final int VERSION_CODE = 51;
+    public static final String VERSION_NAME = "0.5.1";
     public static final String DEFAULT_RELAY_URL = "ws://192.0.2.3:8765/ws";
     public static final String DEFAULT_TOKEN = "";
     public static final String DEFAULT_DEVICE_ID = "tv-1";
@@ -34,9 +34,9 @@ sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<ma
 $BT/aapt2 compile --dir app/src/main/res -o build/manual/compiled/res.zip
 $BT/aapt2 link -o build/manual/base.apk -I "$AJAR" --manifest build/manual/AndroidManifest.xml \
     --java build/manual/gen --min-sdk-version 26 --target-sdk-version 34 \
-    --version-code 47 --version-name 0.4.7 build/manual/compiled/res.zip
+    --version-code 51 --version-name 0.5.1 build/manual/compiled/res.zip
 find app/src/main/java build/manual/gen -name "*.java" > build/manual/sources.txt
-javac -encoding UTF-8 -source 17 -target 17 -cp "$CP" -d build/manual/classes @build/manual/sources.txt
+javac -parameters -encoding UTF-8 -source 17 -target 17 -cp "$CP" -d build/manual/classes @build/manual/sources.txt
 jar cf build/manual/classes.jar -C build/manual/classes .
 $BT/d8 --lib "$AJAR" --output build/manual/dex build/manual/classes.jar \
     build-libs/okhttp-4.12.0.jar build-libs/okio-jvm-3.6.0.jar \

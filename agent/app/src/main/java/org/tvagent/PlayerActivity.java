@@ -160,6 +160,9 @@ public class PlayerActivity extends Activity {
     private String progressKey = "";
     private long startPositionMs;
     private boolean progressSavedOnExit;
+    // While paused, an asynchronous seek is a bookmark, not watched time.
+    private boolean pausedSeek;
+    private long seekTargetMs = -1;
 
     // 0.4.6: media session, resume choice, next-episode queue/panels.
     private MediaSession session;
@@ -262,8 +265,14 @@ public class PlayerActivity extends Activity {
      *  Toggled with the remote's MENU key; while on, the OSD meta
      *  line carries the state, and completion closes the player
      *  instead of offering or auto-playing the next episode. The
-     *  flag is per player session, deliberately not persisted. */
+     *  flag is consumed on completion and cleared when switching streams. */
     private boolean sleepAfterEpisode;
+    private boolean noticeVisible;
+    private final Runnable dismissNotice = () -> {
+        noticeVisible = false;
+        if (centerBadge != null) centerBadge.setVisibility(View.GONE);
+        if (isPausedNow()) updateOsd();
+    };
 
     private final Runnable hideOsd = () -> {
         if (video != null && video.isPlaying()) setOsdVisible(false);
@@ -278,7 +287,9 @@ public class PlayerActivity extends Activity {
     private final Runnable progressTick = new Runnable() {
         @Override public void run() {
             if (isFinishing()) return;
-            if (prepared && video != null && video.isPlaying()) saveProgress();
+            if (prepared && video != null && video.isPlaying() && !choosing && !resolvingNext) {
+                saveProgress();
+            }
             ui.postDelayed(this, PROGRESS_TICK_MS);
         }
     };
@@ -286,7 +297,15 @@ public class PlayerActivity extends Activity {
     private final AudioManager.OnAudioFocusChangeListener focusListener = change -> {
         if (video == null) return;
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
-            try { if (video.isPlaying()) video.pause(); } catch (IllegalStateException ignored) { }
+            // Audio-focus changes are not viewer commands. In particular,
+            // losing focus at the end must not cancel the sleep timer.
+            try {
+                if (video.isPlaying()) {
+                    video.pause();
+                    saveProgress();
+                    publishState();
+                }
+            } catch (IllegalStateException ignored) { }
         }
     };
 
@@ -352,27 +371,32 @@ public class PlayerActivity extends Activity {
                         | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
 
         video.setOnPreparedListener(mp -> {
+            if (isFinishing() || isDestroyed()) return;
             prepared = true;
             if (spinner != null) spinner.setVisibility(View.GONE);
             requestFocus();
             publishState();
-            // Resume: jump to the saved position before start. A
-            // position in the last 5% is a finished play: start over.
+            // Legacy callers may supply a near-end position for a finished
+            // episode. A deliberately saved, unfinished seek is different.
             long dur = 0;
             try { dur = video.getDuration(); } catch (Exception ignored) { }
             if (startPositionMs > 0 && dur > 0
-                    && startPositionMs >= (long) (dur * PlayerProgressStore.FINISH_FRACTION))
-                startPositionMs = 0;
+                    && startPositionMs >= (long) (dur * PlayerProgressStore.FINISH_FRACTION)) {
+                JSONObject bookmark = PlayerProgressStore.get(this, progressKey);
+                long saved = bookmark == null ? 0 : bookmark.optLong("position_ms");
+                if (bookmark == null || bookmark.optBoolean("finished") || saved >= dur
+                        || startPositionMs != saved - 5000) startPositionMs = 0;
+            }
             if (initialPlay && startPositionMs > RESUME_CHOICE_MIN_MS) {
                 // Choice first (0.4.6): park on the resume frame,
                 // paused, and let the viewer decide. Playback starts
                 // only from confirmResumeChoice().
-                try { video.seekTo((int) Math.min(startPositionMs, dur - 1000)); }
+                try { video.seekTo(resumeTarget(dur)); }
                 catch (Exception ignored) { }
                 enterChoiceMode();
             } else {
-                if (startPositionMs > 0 && dur > 0) {
-                    try { video.seekTo((int) Math.min(startPositionMs, dur - 1000)); }
+                if (startPositionMs > 0) {
+                    try { video.seekTo(resumeTarget(dur)); }
                     catch (Exception ignored) { }
                 }
                 video.start();
@@ -398,11 +422,12 @@ public class PlayerActivity extends Activity {
             return true;
         });
         video.setOnCompletionListener(mp -> {
+            if (!prepared || resolvingNext || isFinishing() || isDestroyed()) return;
             // Record completion as a finished play (position resets).
             if (!progressKey.isEmpty()) {
                 long dur = 0;
                 try { dur = video.getDuration(); } catch (Exception ignored) { }
-                PlayerProgressStore.save(this, progressKey, Math.max(dur, 1), Math.max(dur, 1));
+                recordPosition(Math.max(dur, 1), Math.max(dur, 1), false);
                 progressSavedOnExit = true;
             }
             try {
@@ -417,6 +442,7 @@ public class PlayerActivity extends Activity {
             // close itself is the cancellable delayed finish (any
             // key press inside the window keeps the player open).
             if (sleepAfterEpisode) {
+                sleepAfterEpisode = false;
                 flashBadge("Таймер сна: стоп после этой серии");
                 scheduleDelayedFinish();
                 return;
@@ -439,11 +465,20 @@ public class PlayerActivity extends Activity {
         play(getIntent());
     }
 
+    private int resumeTarget(long duration) {
+        long limit = duration > 0 ? Math.max(0, duration - 1000) : Integer.MAX_VALUE;
+        return (int) Math.min(startPositionMs, limit);
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         if (!currentUrl.isEmpty()) {
             saveProgress();
+            // setVideoURI alone can keep VideoView's previous PLAYING target.
+            // A replacement may need to wait for the resume choice.
+            prepared = false;
+            try { video.stopPlayback(); } catch (IllegalStateException ignored) { }
             try {
                 emit("media_stopped", new JSONObject().put("reason", "replaced"));
             } catch (Exception ignored) { }
@@ -527,7 +562,12 @@ public class PlayerActivity extends Activity {
      *  the flags went false while the views stayed VISIBLE. */
     private void resetOverlays() {
         ui.removeCallbacks(countdownTick);
+        ui.removeCallbacks(dismissNotice);
         cancelDelayedFinish();
+        noticeVisible = false;
+        sleepAfterEpisode = false;
+        pausedSeek = false;
+        seekTargetMs = -1;
         countdownCancelled = false;
         if (choicePanel != null) choicePanel.setVisibility(View.GONE);
         if (endPanel != null) endPanel.setVisibility(View.GONE);
@@ -708,6 +748,8 @@ public class PlayerActivity extends Activity {
                 @Override public void onPause() { pausePlayback(); }
                 @Override public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
                     KeyEvent ke = mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN)
+                        cancelDelayedFinish();
                     if (ke != null && ke.getAction() == KeyEvent.ACTION_DOWN
                             && ke.getKeyCode() == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
                         togglePlayPause();
@@ -728,15 +770,21 @@ public class PlayerActivity extends Activity {
                     // dropped; over the end panel they only cancel the
                     // countdown — 0.4.6 let them seek a finished video
                     // under a still-running countdown.
-                    if (choosing) return;
+                    cancelDelayedFinish();
+                    if (choosing || resolvingNext || !prepared) return;
                     if (endPanelActive) { cancelCountdown(); return; }
-                    try { video.seekTo((int) Math.max(0, pos)); } catch (Exception ignored) { }
-                    saveSeekPosition();
+                    try {
+                        long duration = video.getDuration();
+                        long limit = duration > 0 ? duration : Integer.MAX_VALUE;
+                        long target = Math.max(0, Math.min(pos, limit));
+                        video.seekTo((int) target);
+                        saveSeekPosition(target);
+                    } catch (IllegalStateException e) { return; }
                     showOsd();
                     publishState();
                 }
                 @Override public void onSkipToNext() { skipToNext(); }
-                @Override public void onSkipToPrevious() { seekBy(-SEEK_MEDIA_KEY_MS); }
+                @Override public void onSkipToPrevious() { sessionSeek(-SEEK_MEDIA_KEY_MS); }
             }, ui);
             // 0.4.9: declare the standard handler flags instead of 0
             // (the session claimed no capabilities while its callback
@@ -781,7 +829,8 @@ public class PlayerActivity extends Activity {
 
     /** Session-path seek with the panel gate applied (0.4.7). */
     private void sessionSeek(long deltaMs) {
-        if (choosing) return;
+        cancelDelayedFinish();
+        if (choosing || resolvingNext || !prepared) return;
         if (endPanelActive) { cancelCountdown(); return; }
         seekBy(deltaMs);
     }
@@ -795,18 +844,27 @@ public class PlayerActivity extends Activity {
     }
 
     private void resumePlayback() {
+        cancelDelayedFinish();
+        if (!prepared || resolvingNext) return;
         if (choosing) { choiceOnContinue = true; confirmResumeChoice(); return; }
         if (endPanelActive) {
             if (resolveError) retryPendingNext();
             else goNext();
             return;
         }
-        try { video.start(); } catch (IllegalStateException ignored) { }
+        try {
+            video.start();
+            progressSavedOnExit = false;
+            pausedSeek = false;
+        } catch (IllegalStateException ignored) { }
         showOsd();
         publishState();
     }
 
     private void pausePlayback() {
+        cancelDelayedFinish();
+        if (endPanelActive) { cancelCountdown(); return; }
+        if (!prepared || choosing || resolvingNext) return;
         try {
             if (video.isPlaying()) {
                 video.pause();
@@ -903,11 +961,12 @@ public class PlayerActivity extends Activity {
         new Thread(() -> {
             final String file = fetchResolve(item.resolveUrl);
             ui.post(() -> {
-                if (isFinishing() || gen != playGeneration) return;
+                if (isFinishing() || isDestroyed() || gen != playGeneration
+                        || pendingNext != item || !resolvingNext) return;
                 if (file != null && !file.isEmpty()) {
                     resolvingNext = false;
                     startNext(item, file);
-                } else if (attempt < 1) {
+                } else if (attempt < 2) {
                     // Two attempts total (0.5.0): the read budget per
                     // attempt now covers the whole relay+service
                     // chain (see fetchResolve), so the old third try
@@ -956,10 +1015,14 @@ public class PlayerActivity extends Activity {
             JSONObject data = new JSONObject(buf.toString("UTF-8"));
             if (!data.optBoolean("ok", true)) return null;
             JSONObject play = data.optJSONObject("play");
-            String file = play != null ? play.optString("file", "")
-                    : data.optString("file", "");
+            Object value = play == null ? null : play.opt("file");
+            if (!(value instanceof String)) value = data.opt("file");
+            if (!(value instanceof String)) return null;
+            String file = ((String) value).trim();
             if (file.startsWith("//")) file = "https:" + file;
-            return file.isEmpty() ? null : file;
+            Uri uri = Uri.parse(file);
+            return ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()))
+                    && uri.getHost() != null && !uri.getHost().isEmpty() ? file : null;
         } catch (Exception e) {
             return null;
         } finally {
@@ -992,7 +1055,7 @@ public class PlayerActivity extends Activity {
 
     /** Actually switch the video to the (fresh or baked) next file. */
     private void startNext(NextItem item, String fileUrl) {
-        cancelDelayedFinish();
+        resetOverlays();
         playGeneration++;
         pendingNext = null;
         currentUrl = fileUrl;
@@ -1015,14 +1078,14 @@ public class PlayerActivity extends Activity {
         if (spinner != null) spinner.setVisibility(View.VISIBLE);
         setOsdVisible(false);
         video.setVideoURI(Uri.parse(fileUrl));
-        video.start();
         publishState();
     }
 
     /** Media Next / OSD next: immediate switch, or an honest notice
      *  when there is no next episode. */
     private void skipToNext() {
-        if (choosing || resolvingNext) return;
+        cancelDelayedFinish();
+        if (!prepared || choosing || resolvingNext) return;
         if (endPanelActive) {
             if (resolveError) retryPendingNext();
             else goNext();
@@ -1042,12 +1105,12 @@ public class PlayerActivity extends Activity {
 
     private void flashBadge(String text) {
         if (centerBadge == null) return;
+        ui.removeCallbacks(dismissNotice);
+        noticeVisible = true;
         centerBadge.setTextSize(30);
         centerBadge.setText(text);
         centerBadge.setVisibility(View.VISIBLE);
-        ui.postDelayed(() -> {
-            if (centerBadge != null && !isPausedNow()) centerBadge.setVisibility(View.GONE);
-        }, 2500);
+        ui.postDelayed(dismissNotice, 2500);
     }
 
     private boolean isPausedNow() {
@@ -1082,7 +1145,7 @@ public class PlayerActivity extends Activity {
                     a.skipToNext();
                     break;
                 case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-                    a.seekBy(-SEEK_MEDIA_KEY_MS);
+                    a.sessionSeek(-SEEK_MEDIA_KEY_MS);
                     break;
                 case KeyEvent.KEYCODE_MEDIA_STOP:
                     a.saveProgress();
@@ -1148,7 +1211,7 @@ public class PlayerActivity extends Activity {
         // Big centre pause badge (0.4.6): the paused state must be
         // visible from the sofa, not only as small OSD text. Notices
         // (flashBadge) share the badge — don't fight them.
-        if (centerBadge != null && !choosing && !endPanelActive) {
+        if (centerBadge != null && !noticeVisible && !choosing && !endPanelActive) {
             if (!playing && prepared) {
                 centerBadge.setTextSize(54);
                 centerBadge.setText("❚❚");
@@ -1333,58 +1396,56 @@ public class PlayerActivity extends Activity {
     }
 
     private void togglePlayPause() {
+        cancelDelayedFinish();
+        if (!prepared || resolvingNext) return;
         if (choosing) { confirmResumeChoice(); return; }
-        if (endPanelActive) {
-            // The session-key path and skipToNext both retry a failed
-            // resolve; this path sent goNext() unconditionally, which
-            // on an empty queue just closed the player (0.5.0, Qwen
-            // audit #9 — the branch DeepSeek's 0.4.9 fix missed here).
-            if (resolveError) retryPendingNext();
-            else goNext();
-            return;
-        }
-        try {
-            if (video.isPlaying()) {
-                video.pause();
-                saveProgress();
-            } else {
-                video.start();
-            }
-        } catch (IllegalStateException ignored) { }
-        showOsd();
-        publishState();
+        if (endPanelActive || isPausedNow()) resumePlayback();
+        else pausePlayback();
     }
 
     private void seekBy(long deltaMs) {
+        if (!prepared || resolvingNext) return;
         try {
             long dur = video.getDuration();
             long pos = video.getCurrentPosition();
             if (dur <= 0) return;
             long target = Math.max(0, Math.min(dur - 500, pos + deltaMs));
             video.seekTo((int) target);
-            saveSeekPosition();
+            saveSeekPosition(target);
         } catch (IllegalStateException ignored) { }
         showOsd();
         publishState();
     }
 
+    private void recordPosition(long position, long duration, boolean seek) {
+        String root = initialPlay ? null : getIntent().getStringExtra("progress_key");
+        PlayerProgressStore.record(this, progressKey, position, duration, seek, root, title);
+    }
+
     /** Persist the current position under progress_key (no-op without
      *  one). PlayerProgressStore applies the 95% finished rule. */
     private void saveProgress() {
-        if (progressKey.isEmpty() || video == null || !prepared) return;
+        // An unconfirmed preview is rewound by 5 s. A completed decoder can
+        // report zero. Neither is a new viewing position on exit/replacement.
+        if (progressKey.isEmpty() || video == null || !prepared || choosing
+                || resolvingNext || progressSavedOnExit || pausedSeek) return;
         try {
-            PlayerProgressStore.save(this, progressKey,
-                    video.getCurrentPosition(), video.getDuration());
+            long position = video.getCurrentPosition();
+            if (position == seekTargetMs) return;
+            seekTargetMs = -1;
+            recordPosition(position, video.getDuration(), false);
         } catch (IllegalStateException ignored) { }
     }
 
-    /** Persist after a seek (0.4.7): a seek alone never finishes a
-     *  play, so this goes through saveSeek, not the 95% rule. */
-    private void saveSeekPosition() {
+    /** A seek alone never finishes a play, even in the last 5%. */
+    private void saveSeekPosition(long target) {
         if (progressKey.isEmpty() || video == null || !prepared) return;
         try {
-            PlayerProgressStore.saveSeek(this, progressKey,
-                    video.getCurrentPosition(), video.getDuration());
+            // getCurrentPosition can still point at the previous frame.
+            pausedSeek = !video.isPlaying();
+            seekTargetMs = target;
+            progressSavedOnExit = false;
+            recordPosition(target, video.getDuration(), true);
         } catch (IllegalStateException ignored) { }
     }
 
@@ -1452,11 +1513,8 @@ public class PlayerActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (instance == this) instance = null;
-        ui.removeCallbacks(hideOsd);
-        ui.removeCallbacks(osdTick);
-        ui.removeCallbacks(progressTick);
-        ui.removeCallbacks(countdownTick);
-        ui.removeCallbacks(delayedFinish);
+        playGeneration++;
+        ui.removeCallbacksAndMessages(null);
         if (session != null) {
             try {
                 session.setActive(false);

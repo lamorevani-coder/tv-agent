@@ -60,7 +60,7 @@ public final class TileMenu {
         final boolean wanted = !url.isEmpty() && LocalStore.isWanted(ctx, url);
         final boolean blacklisted = !url.isEmpty() && LocalStore.isBlacklisted(ctx, url);
         final JSONObject progress = url.isEmpty() ? null : LocalStore.getProgress(ctx, url);
-        final int episode = progress == null ? 0 : progress.optInt("episode", 0);
+        final int episode = LocalStore.nextEpisode(progress);
 
         Dialog dialog = new Dialog(ctx);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -136,7 +136,7 @@ public final class TileMenu {
             panel.addView(want, rowLp(ctx, 8));
 
             TextView black = item(ctx, blacklisted
-                    ? "Убрать из чёрного списка" : "В чёрный список");
+                    ? "Вернуть в списки" : "Скрыть из списков");
             black.setOnClickListener(v -> {
                 if (blacklisted) LocalStore.removeFromBlacklist(ctx, url);
                 else LocalStore.addToBlacklist(ctx, tile);
@@ -147,12 +147,15 @@ public final class TileMenu {
         }
 
         TextView hint = new TextView(ctx);
-        hint.setText("OK — выбрать · Back — закрыть");
+        hint.setText("OK   Выбрать     Назад   Закрыть");
         Theme.applyHint(hint);
         hint.setFocusable(false);
         panel.addView(hint, rowLp(ctx, 14));
 
-        dialog.setContentView(panel, new LinearLayout.LayoutParams(
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
+        scroll.setFocusable(false);
+        scroll.addView(panel);
+        dialog.setContentView(scroll, new LinearLayout.LayoutParams(
                 Theme.dp(ctx, 380), LinearLayout.LayoutParams.WRAP_CONTENT));
         Window window = dialog.getWindow();
         if (window != null) {

@@ -126,7 +126,30 @@ public class A11yRepairTest {
         }
     }
 
+    @Test public void firstFocusOpensSettingsOnlyOncePerBuild() {
+        try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
+            MainActivity a = c.get();
+            c.windowFocusChanged(true);
+            idle(10);
+            ShadowActivity.IntentForResult target = Shadows.shadowOf(a).getNextStartedActivityForResult();
+            assertNotNull(target);
+            assertEquals(Settings.ACTION_ACCESSIBILITY_SETTINGS,target.intent.getAction());
+            assertEquals(BuildConfig.VERSION_CODE, Prefs.a11yAutoOpenedForCode(app));
+            assertEquals(target.intent,Shadows.shadowOf(a).getNextStartedActivity());
+            assertNull(ShadowAlertDialog.getLatestAlertDialog());
+            c.windowFocusChanged(false);
+            c.pause();
+            a.onActivityResult(target.requestCode,Activity.RESULT_CANCELED,null);
+            c.resume();
+            c.windowFocusChanged(true);
+            idle(10);
+            assertNull(Shadows.shadowOf(a).getNextStartedActivity());
+        }
+    }
+
     @Test public void repairTripReturnsToEnabledHomeEvenBeforeServiceBinds() throws Exception {
+        // Exercise the dialog on a later visit, after this build's one auto-open.
+        Prefs.markA11yAutoOpened(app, BuildConfig.VERSION_CODE);
         enableHome();
         A11yHealth.record(app,start,lost,true);
         try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
@@ -193,6 +216,7 @@ public class A11yRepairTest {
     @Test public void ordinaryVisitFromAgentStaysInAgentEvenWhenHomeEnabled() throws Exception {
         enableHome();
         arm(620_000);
+        Prefs.markA11yAutoOpened(app, BuildConfig.VERSION_CODE);
         try (var c=Robolectric.buildActivity(MainActivity.class).setup()) {
             MainActivity a = c.get();
             a.findViewById(R.id.a11yButton).performClick();

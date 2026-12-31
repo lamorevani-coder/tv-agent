@@ -34,8 +34,15 @@ public final class PlayerProgressStore {
     }
 
     public static void save(Context ctx, String key, long positionMs, long durationMs) {
+        record(ctx, key, positionMs, durationMs, false, null, null);
+    }
+
+    /** The root key connects a queued item to the exact play the caller
+     *  started. A late save from some other queue cannot advance it. */
+    static void record(Context ctx, String key, long positionMs, long durationMs,
+                       boolean seek, String queueRoot, String title) {
         if (ctx == null || key == null || key.isEmpty()) return;
-        boolean finished = durationMs > 0 && positionMs >= 0
+        boolean finished = !seek && durationMs > 0 && positionMs >= 0
                 && positionMs >= (long) (durationMs * FINISH_FRACTION);
         try {
             JSONObject rec = new JSONObject()
@@ -43,6 +50,10 @@ public final class PlayerProgressStore {
                     .put("duration_ms", Math.max(0, durationMs))
                     .put("finished", finished)
                     .put("updated_at", System.currentTimeMillis());
+            if (queueRoot != null && !queueRoot.isEmpty()) {
+                rec.put("queue_root", queueRoot);
+                rec.put("queue_title", title);
+            }
             store(ctx).edit().putString(key, rec.toString()).apply();
         } catch (Exception ignored) { }
     }
@@ -70,15 +81,7 @@ public final class PlayerProgressStore {
      *  point (Kimi audit). finished is stored false; a record that was
      *  finished and is seeked back into the middle honestly un-finishes. */
     public static void saveSeek(Context ctx, String key, long positionMs, long durationMs) {
-        if (ctx == null || key == null || key.isEmpty()) return;
-        try {
-            JSONObject rec = new JSONObject()
-                    .put("position_ms", Math.max(0, positionMs))
-                    .put("duration_ms", Math.max(0, durationMs))
-                    .put("finished", false)
-                    .put("updated_at", System.currentTimeMillis());
-            store(ctx).edit().putString(key, rec.toString()).apply();
-        } catch (Exception ignored) { }
+        record(ctx, key, positionMs, durationMs, true, null, null);
     }
 
     /** Mark a record as folded into the module store at its current

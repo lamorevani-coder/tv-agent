@@ -31,10 +31,7 @@ public class SoonScreen extends LinearLayout {
         super(ctx);
         this.host = host;
         setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): no zone paints over another.
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
@@ -61,12 +58,12 @@ public class SoonScreen extends LinearLayout {
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
                 @Override public void onContinue(JSONObject t, JSONObject p) {
-                    if (p != null && p.optInt("episode", 0) > 0)
-                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                    if (p != null && LocalStore.nextEpisode(p) > 0)
+                        host.openSerial(t.optString("url", ""), LocalStore.nextEpisode(p),
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { load(); }
+                @Override public void onChanged() { grid.refreshLocal(); }
             });
             return true;
         });
@@ -76,6 +73,14 @@ public class SoonScreen extends LinearLayout {
         addView(grid, gridLp);
 
         addView(focusLine);
+        grid.onHidden(() -> {
+            if (grid.getTileCount() == 0) {
+                grid.setVisibility(GONE);
+                focusLine.setVisibility(GONE);
+                status.setVisibility(VISIBLE);
+                Theme.offerRetry(status, "Все сериалы в списке скрыты", this::load);
+            }
+        });
 
         load();
     }
@@ -91,6 +96,9 @@ public class SoonScreen extends LinearLayout {
     }
 
     private void load() {
+        Theme.resetMessage(status);
+        focusLine.show(null);
+        focusLine.setVisibility(GONE);
         status.setText("Загрузка…");
         status.setVisibility(VISIBLE);
         grid.setVisibility(GONE);
@@ -107,12 +115,7 @@ public class SoonScreen extends LinearLayout {
                 if (gen != generation) return;
                 if (result == null) {
                     grid.clearTiles();
-                    status.setText("Список не загрузился. Проверьте соединение и попробуйте ещё раз.");
-                    status.setVisibility(VISIBLE);
-                    // Only element on screen: keep it focusable so
-                    // the remote is never dead here (0.5.0).
-                    status.setFocusable(true);
-                    status.post(status::requestFocus);
+                    Theme.offerRetry(status, "Список не загрузился", this::load);
                     return;
                 }
                 status.setFocusable(false);
@@ -126,6 +129,7 @@ public class SoonScreen extends LinearLayout {
                 } else {
                     status.setVisibility(GONE);
                     grid.setVisibility(VISIBLE);
+                    focusLine.setVisibility(VISIBLE);
                     grid.focusFirst();
                     enrichTiles(visible);
                 }
@@ -137,6 +141,7 @@ public class SoonScreen extends LinearLayout {
      *  reasoning as TopScreen — tiles must not depend on the
      *  service meta cache's warmth at load time. */
     private void enrichTiles(JSONArray items) {
+        final int request = generation;
         if (items == null || items.length() == 0) return;
         List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
@@ -158,6 +163,7 @@ public class SoonScreen extends LinearLayout {
             }
             final JSONObject meta = map;
             host.post(() -> {
+                if (request != generation) return;
                 Iterator<String> keys = meta.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();

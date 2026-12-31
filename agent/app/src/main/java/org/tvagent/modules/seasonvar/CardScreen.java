@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.GridLayout;
 import android.widget.HorizontalScrollView;
@@ -24,11 +25,8 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Serial details (DESIGN-NEW.md §3.4): big poster and the action
- *  buttons on the left; on the right the RU title (34sp), the original
- *  title, the meta line, rating chips and the description — each drawn
- *  only when the field is really present (§2.2) — then translation
- *  chips and the episode grid of the chosen translation.
+/** The poster and list controls stay put. Play, seasons, voices and episodes
+ *  share one scrollable column.
  *
  *  Data comes from SeasonvarClient.card(url, pageId); when the card
  *  endpoint is unavailable or errors, the screen falls back to
@@ -42,11 +40,10 @@ import java.util.regex.Pattern;
  *  video itself starts as PlayerActivity with a "url" extra. */
 public class CardScreen extends LinearLayout {
 
-    private static final int EPISODE_COLUMNS = 3;    // §3.4
-    private static final int EPISODE_W_DP = 150;     // §3.4
-    private static final int EPISODE_H_DP = 52;      // §3.4
-    private static final int ACTION_H_DP = 44;       // §3.4
-    private static final int CHIP_H_DP = 36;         // §3.4
+    private static final int EPISODE_COLUMNS = 4;
+    private static final int EPISODE_H_DP = 44;
+    private static final int ACTION_H_DP = 38;
+    private static final int CHIP_H_DP = 36;
     private static final Pattern PAGE_ID =
             Pattern.compile("/serial-(\\d+)-");
 
@@ -70,9 +67,8 @@ public class CardScreen extends LinearLayout {
     private final TextView metaView;
     private final LinearLayout ratingsRow;
     private final TextView descriptionView;
-    private final TextView directorView;
-    private final TextView actorsView;
-    private boolean actorsExpanded;
+    private final TextView aboutButton;
+    private int lastEpisode = -1;
     private final HorizontalScrollView seasonsScroll;
     private final LinearLayout seasonsRow;
     private final LinearLayout translationsRow;
@@ -99,17 +95,17 @@ public class CardScreen extends LinearLayout {
     private int translationIndex = -1;
     private final List<TextView> translationChips = new ArrayList<>();
     private int generation = 0;
+    private int playRequest;
+
+    @Override protected void onDetachedFromWindow() {
+        playRequest++;
+        super.onDetachedFromWindow();
+    }
     /** Deep link (0.4.7): 1-based episode to land on, 0 = none; the
      *  translation key to preselect, null = the stored preference. */
     private int deepEpisode = 0;
     private String deepTranslationKey;
-    /** Armed SYNCHRONOUSLY by buildEpisodes when it posts the
-     *  deep-link focus; consumed (cleared) by render()'s own post,
-     *  which runs after it. 0.4.7 cleared the flag inside the deep
-     *  post itself, so by the time render()'s post checked it the
-     *  flag was already down and focusEntry() still ran — the deep
-     *  link landed on «Смотреть» instead of the episode (0.4.9 fix). */
-    private boolean deepFocusArmed;
+    private View openingEpisode;
 
     public CardScreen(Context ctx, ScreenHost host, String url) {
         this(ctx, host, url, pageIdFromUrl(url));
@@ -130,10 +126,7 @@ public class CardScreen extends LinearLayout {
         this.url = url == null ? "" : url;
         this.pageIdHint = pageId > 0 ? pageId : pageIdFromUrl(this.url);
         setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): see FocusLine's note.
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
@@ -155,44 +148,29 @@ public class CardScreen extends LinearLayout {
         content.setVisibility(GONE);
         addView(content, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // ---- left zone: poster 200x300, actions under it (§3.4)
         LinearLayout left = new LinearLayout(ctx);
         left.setOrientation(VERTICAL);
         posterView = new ImageView(ctx);
         posterView.setScaleType(ImageView.ScaleType.CENTER_CROP);
         posterView.setBackground(Theme.cardBackground(ctx));
-        posterView.setFocusable(false);
-        left.addView(posterView, new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP),
-                Theme.dp(ctx, Theme.POSTER_DETAIL_H_DP)));
-        watchButton = actionButton("▶ Смотреть", v -> watch());
-        LayoutParams watchLp = new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
-        watchLp.topMargin = Theme.dp(ctx, 16);
-        left.addView(watchButton, watchLp);
+        posterView.setClipToOutline(true);
+        // Let the art shrink before a single remote action can be clipped.
+        left.addView(posterView, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
         favoriteButton = actionButton("В мои сериалы", v -> toggleFavorite());
-        LayoutParams favLp = new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
-        favLp.topMargin = Theme.dp(ctx, 10);
-        left.addView(favoriteButton, favLp);
-        // Local lists (0.4.9): «Хочу посмотреть» / «Чёрный список» —
-        // device-only state in LocalStore, like My Series.
         wantButton = actionButton("Хочу посмотреть", v -> toggleWant());
-        LayoutParams wantLp = new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
-        wantLp.topMargin = Theme.dp(ctx, 10);
-        left.addView(wantButton, wantLp);
-        blacklistButton = actionButton("В чёрный список", v -> toggleBlacklist());
-        LayoutParams blLp = new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), Theme.dp(ctx, ACTION_H_DP));
-        blLp.topMargin = Theme.dp(ctx, 10);
-        left.addView(blacklistButton, blLp);
-        content.addView(left, new LayoutParams(
-                Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP), LayoutParams.WRAP_CONTENT));
+        blacklistButton = actionButton("Скрыть из списков", v -> toggleBlacklist());
+        for (TextView button : new TextView[]{favoriteButton, wantButton, blacklistButton}) {
+            LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, Theme.dp(ctx, ACTION_H_DP));
+            lp.topMargin = Theme.dp(ctx, 8);
+            left.addView(button, lp);
+        }
+        content.addView(left, new LayoutParams(Theme.dp(ctx, Theme.POSTER_DETAIL_W_DP),
+                LayoutParams.MATCH_PARENT));
 
         // ---- right zone: scrollable, fields only when present (§3.4)
         rightScroll = new ScrollView(ctx);
         rightScroll.setVerticalScrollBarEnabled(false);
+        rightScroll.setSmoothScrollingEnabled(false);
         // The scroll viewport MUST clip (0.4.4): with clipping off, the
         // episode rows painted past the bottom edge over the shell's
         // fixed hint line on the live TV (0.4.3).
@@ -210,54 +188,43 @@ public class CardScreen extends LinearLayout {
         content.addView(rightScroll, rightLp);
 
         titleView = new TextView(ctx);
-        Theme.applyDetailTitle(titleView);   // 34sp, up to 2 lines
+        Theme.applyDetailTitle(titleView);
+        titleView.setEllipsize(TextUtils.TruncateAt.END);   // 34sp, up to 2 lines
         titleView.setFocusable(false);
         right.addView(titleView, rightRowLp(ctx, 0));
 
         originalView = new TextView(ctx);
-        Theme.applyOriginalTitle(originalView);
-        originalView.setFocusable(false);
-        right.addView(originalView, rightRowLp(ctx, 6));
+        Theme.applyMeta(originalView);
+        originalView.setSingleLine(true);
+        originalView.setEllipsize(TextUtils.TruncateAt.END);
+        right.addView(originalView, rightRowLp(ctx, 3));
 
+        LinearLayout facts = new LinearLayout(ctx);
+        facts.setGravity(Gravity.CENTER_VERTICAL);
+        ratingsRow = new LinearLayout(ctx);
+        ratingsRow.setGravity(Gravity.CENTER_VERTICAL);
+        facts.addView(ratingsRow);
         metaView = new TextView(ctx);
         Theme.applyMeta(metaView);
-        metaView.setFocusable(false);
-        right.addView(metaView, rightRowLp(ctx, 8));
-
-        ratingsRow = new LinearLayout(ctx);
-        ratingsRow.setOrientation(HORIZONTAL);
-        ratingsRow.setFocusable(false);
-        right.addView(ratingsRow, rightRowLp(ctx, 10));
+        metaView.setSingleLine(true);
+        metaView.setEllipsize(TextUtils.TruncateAt.END);
+        facts.addView(metaView, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        right.addView(facts, rightRowLp(ctx, 8));
 
         descriptionView = new TextView(ctx);
-        Theme.applyBody(descriptionView);
-        descriptionView.setFocusable(false);
-        right.addView(descriptionView, rightRowLp(ctx, 12));
-
-        // «О сериале» (0.4.7): director line and the actors list from
-        // the season page's own info block, shown only when the
-        // service parsed them — never invented. The actors view is
-        // focusable and expands on OK (the list is long; two lines by
-        // default).
-        directorView = new TextView(ctx);
-        Theme.applyMeta(directorView);
-        directorView.setFocusable(false);
-        right.addView(directorView, rightRowLp(ctx, 8));
-
-        actorsView = new TextView(ctx);
-        Theme.applyMeta(actorsView);
-        actorsView.setMaxLines(2);
-        actorsView.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        actorsView.setFocusable(true);
-        actorsView.setFocusableInTouchMode(false);
-        actorsView.setClickable(true);
-        actorsView.setOnClickListener(v -> toggleActors());
-        actorsView.setOnFocusChangeListener((v, hasFocus) -> {
-            actorsView.setBackground(
-                    hasFocus ? Theme.focusBackground(ctx, 0x00000000) : null);
-            if (hasFocus) scrollToChild(actorsView);
-        });
-        right.addView(actorsView, rightRowLp(ctx, 6));
+        Theme.style(descriptionView, 15, Theme.TEXT_SECONDARY, false);
+        descriptionView.setMaxLines(2);
+        descriptionView.setEllipsize(TextUtils.TruncateAt.END);
+        descriptionView.setLineSpacing(0, 1.15f);
+        right.addView(descriptionView, rightRowLp(ctx, 9));
+        LinearLayout actions = new LinearLayout(ctx);
+        watchButton = actionButton("▶   Смотреть", v -> watch());
+        actions.addView(watchButton, new LayoutParams(LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 40)));
+        aboutButton = actionButton("О сериале", v -> showAbout());
+        LayoutParams about = new LayoutParams(LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 40));
+        about.leftMargin = Theme.dp(ctx, 10);
+        actions.addView(aboutButton, about);
+        right.addView(actions, rightRowLp(ctx, 12));
 
         // Season selector (0.4.8): a chip row in the same flow as the
         // translation chips, directly above them; built by
@@ -265,6 +232,7 @@ public class CardScreen extends LinearLayout {
         // than one season page for this serial.
         seasonsScroll = new HorizontalScrollView(ctx);
         seasonsScroll.setHorizontalScrollBarEnabled(false);
+        seasonsScroll.setSmoothScrollingEnabled(false);
         seasonsScroll.setFocusable(false);
         seasonsScroll.setVisibility(GONE);
         seasonsRow = new LinearLayout(ctx);
@@ -275,26 +243,29 @@ public class CardScreen extends LinearLayout {
 
         HorizontalScrollView chipsScroll = new HorizontalScrollView(ctx);
         chipsScroll.setHorizontalScrollBarEnabled(false);
+        chipsScroll.setSmoothScrollingEnabled(false);
         chipsScroll.setFocusable(false);
         translationsRow = new LinearLayout(ctx);
         translationsRow.setOrientation(HORIZONTAL);
         chipsScroll.addView(translationsRow, new HorizontalScrollView.LayoutParams(
                 LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT));
-        right.addView(chipsScroll, rightRowLp(ctx, 18));
+        right.addView(chipsScroll, rightRowLp(ctx, 9));
 
         episodesHeading = new TextView(ctx);
-        Theme.applyShelfTitle(episodesHeading);
+        Theme.style(episodesHeading, 17, Theme.TEXT, true);
+        episodesHeading.setSingleLine(true);
+        episodesHeading.setEllipsize(TextUtils.TruncateAt.END);
         episodesHeading.setFocusable(false);
-        right.addView(episodesHeading, rightRowLp(ctx, 16));
+        right.addView(episodesHeading, rightRowLp(ctx, 11));
 
         episodesGrid = new GridLayout(ctx);
         episodesGrid.setColumnCount(EPISODE_COLUMNS);
         episodesGrid.setClipChildren(false);
         episodesGrid.setClipToPadding(false);
-        right.addView(episodesGrid, rightRowLp(ctx, 10));
+        right.addView(episodesGrid, rightRowLp(ctx, 8));
 
         noTranslations = new TextView(ctx);
-        noTranslations.setText("Озвучек не найдено — сайт не отдал серии");
+        noTranslations.setText("Серии пока недоступны. Выберите другой сезон или озвучку.");
         Theme.applyMeta(noTranslations);
         noTranslations.setFocusable(false);
         noTranslations.setVisibility(GONE);
@@ -326,9 +297,11 @@ public class CardScreen extends LinearLayout {
      *  SeasonvarActivity.onResume calls this on every return. */
     public void onReturnFromPlayer() {
         foldPlayerProgress();
-        if (card == null) return; // nothing rendered yet: load() folds too
+        if (card == null) return;
+        boolean restoreEpisode = episodesGrid.hasFocus();
         buildEpisodes();
         updateWatchLabel();
+        if (restoreEpisode) focusEpisode(lastEpisode);
     }
 
     /** Entry focus (§3.4): «Продолжить»/«Смотреть», else the favorite
@@ -358,37 +331,13 @@ public class CardScreen extends LinearLayout {
         }
     }
 
-    /** Fold the positions the player recorded (0.4.5) into LocalStore.
-     *  0.4.7 (Kimi audit #3): the fold MARKS each record folded and
-     *  leaves it in the player store — the 0.4.6 clear() here deleted
-     *  the only copy the relay road's resume reads (the player
-     *  self-resumes from its own store), so a seasonvar.play after
-     *  any card visit started from zero. The fold now also walks
-     *  EVERY episode record of this serial, not only the one
-     *  LocalStore points at, and skips records already folded at
-     *  their current updated_at, so a stale record cannot overwrite
-     *  a newer LocalStore position. */
     private void foldPlayerProgress() {
-        Context ctx = getContext();
-        String prefix = "sv|" + url + "|";
-        for (String key : PlayerProgressStore.keysWithPrefix(ctx, prefix)) {
-            JSONObject rec = PlayerProgressStore.get(ctx, key);
-            if (rec == null || !PlayerProgressStore.foldNeeded(rec)) continue;
-            // sv|<serial url>|<translation>|<episode number>
-            String[] parts = key.split("\\|", -1);
-            if (parts.length != 4) continue;
-            int episode;
-            try { episode = Integer.parseInt(parts[3]); }
-            catch (Exception e) { continue; }
-            LocalStore.updatePosition(ctx, url, parts[2], episode,
-                    rec.optLong("position_ms", 0), rec.optLong("duration_ms", 0),
-                    rec.optBoolean("finished", false));
-            PlayerProgressStore.markFolded(ctx, key);
-        }
+        LocalStore.foldPlayerProgress(getContext(), url);
     }
 
     // ------------------------------------------------------------------- data
     private void load() {
+        playRequest++;
         foldPlayerProgress();
         if (url.isEmpty()) {
             showError("Нет ссылки на сериал");
@@ -476,14 +425,16 @@ public class CardScreen extends LinearLayout {
         descriptionView.setText(description);
         descriptionView.setVisibility(description.isEmpty() ? GONE : VISIBLE);
 
-        buildAbout(data);
+        metaView.setPadding(ratingsRow.getChildCount() == 0 ? 0 : Theme.dp(getContext(), 14), 0, 0, 0);
+        aboutButton.setVisibility(description.isEmpty() && SeasonvarClient.str(data, "director").isEmpty()
+                && actorsString(data.opt("actors")).isEmpty() && metaLine.isEmpty() ? GONE : VISIBLE);
 
         favoriteButton.setText(LocalStore.isFavorite(getContext(), url)
-                ? "Убрать из моих сериалов" : "В мои сериалы");
+                ? "✓ В моих сериалах" : "В мои сериалы");
         wantButton.setText(LocalStore.isWanted(getContext(), url)
-                ? "Убрать из «Хочу посмотреть»" : "Хочу посмотреть");
+                ? "✓ Хочу посмотреть" : "Хочу посмотреть");
         blacklistButton.setText(LocalStore.isBlacklisted(getContext(), url)
-                ? "Убрать из чёрного списка" : "В чёрный список");
+                ? "Вернуть в списки" : "Скрыть из списков");
 
         serialId = data.optInt("serial_id", 0);
         buildSeasons(data);
@@ -493,10 +444,14 @@ public class CardScreen extends LinearLayout {
         status.setVisibility(GONE);
         retryButton.setVisibility(GONE);
         content.setVisibility(VISIBLE);
+        final int request = generation;
+        final View landing = openingEpisode;
+        openingEpisode = null;
         post(() -> {
-            if (deepFocusArmed) {
-                deepFocusArmed = false; // consumed here, not by the deep post
-                return; // buildEpisodes owns this landing
+            if (request != generation || !isShown()) return;
+            if (landing != null && landing.isShown() && landing.requestFocus()) {
+                scrollToChild(landing);
+                return;
             }
             if (seasonFocusArmed) {
                 seasonFocusArmed = false;
@@ -607,25 +562,20 @@ public class CardScreen extends LinearLayout {
         ratingsRow.setVisibility(ratingsRow.getChildCount() > 0 ? VISIBLE : GONE);
     }
 
-    /** «О сериале» (0.4.7): director and actors from the season page's
-     *  info block (service parses them into the card). Each line is
-     *  shown only when its field came — the guest tooltip has neither,
-     *  so a card without them simply has no block. */
-    private void buildAbout(JSONObject data) {
-        String director = SeasonvarClient.str(data, "director");
-        directorView.setText(director.isEmpty() ? "" : "Режиссёр: " + director);
-        directorView.setVisibility(director.isEmpty() ? GONE : VISIBLE);
-
-        String actors = actorsString(data.opt("actors"));
-        actorsExpanded = false;
-        actorsView.setMaxLines(2);
-        actorsView.setText(actors.isEmpty() ? "" : "В ролях: " + actors);
-        actorsView.setVisibility(actors.isEmpty() ? GONE : VISIBLE);
-    }
-
-    private void toggleActors() {
-        actorsExpanded = !actorsExpanded;
-        actorsView.setMaxLines(actorsExpanded ? Integer.MAX_VALUE : 2);
+    private void showAbout() {
+        if (card == null) return;
+        StringBuilder text = new StringBuilder();
+        String director = SeasonvarClient.str(card, "director");
+        String cast = actorsString(card.opt("actors"));
+        for (String part : new String[]{SeasonvarClient.str(card, "title_en"), buildMetaLine(card),
+                SeasonvarClient.str(card, "description"), director.isEmpty() ? "" : "Режиссёр  " + director,
+                cast.isEmpty() ? "" : "В ролях  " + cast}) {
+            if (part.isEmpty()) continue;
+            if (text.length() > 0) text.append("\n\n");
+            text.append(part);
+        }
+        new android.app.AlertDialog.Builder(getContext()).setTitle(serialTitle).setMessage(text)
+                .setPositiveButton("Закрыть", null).show();
     }
 
     private static String actorsString(Object actors) {
@@ -704,7 +654,7 @@ public class CardScreen extends LinearLayout {
         int byNumber = data.optInt("season_number", 0);
         for (int i = 0; i < seasonPages.length(); i++) {
             JSONObject sp = seasonPages.optJSONObject(i);
-            if (sp != null && (sp.optInt("page_id", 0) == pageId
+            if (sp != null && ((pageId > 0 && sp.optInt("page_id", 0) == pageId)
                     || url.equals(sp.optString("url", ""))))
                 seasonIndex = i;
         }
@@ -725,7 +675,7 @@ public class CardScreen extends LinearLayout {
             final int index = i;
             final String seasonUrl = sp.optString("url", "");
             TextView chip = new TextView(ctx);
-            chip.setText(season + " " + TileView.seasonsWord(season));
+            chip.setText("Сезон " + season);
             chip.setGravity(Gravity.CENTER);
             chip.setSingleLine(true);
             chip.setFocusable(true);
@@ -764,18 +714,8 @@ public class CardScreen extends LinearLayout {
         }
     }
 
-    /** Same language as the translation chips: amber for the current
-     *  season, amber frame for a focused other season. */
     private void styleSeasonChip(TextView chip, int index, boolean focused) {
-        Context ctx = getContext();
-        boolean active = index == seasonIndex;
-        Theme.applyChipText(chip, active);
-        chip.setBackground(focused && !active
-                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
-                : Theme.chipBackground(ctx, active));
-        if (focused && !active) chip.setTextColor(Theme.TEXT);
-        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
-                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+        Theme.option(chip, index == seasonIndex, focused);
     }
 
     /** Reload this card on another season's page, in place: the back
@@ -790,6 +730,7 @@ public class CardScreen extends LinearLayout {
         pageIdHint = pageIdFromUrl(seasonUrl);
         pageId = 0;
         card = null;
+        lastEpisode = -1;
         translationIndex = -1;
         deepEpisode = 0;
         deepTranslationKey = null;
@@ -844,7 +785,7 @@ public class CardScreen extends LinearLayout {
             return;
         }
         noTranslations.setVisibility(GONE);
-        translationIndex = 0;
+        translationIndex = -1;
         // A deep link's translation outranks the stored preference
         // (0.4.7): the viewer came for THAT voice's episode.
         String preferred = deepTranslationKey;
@@ -854,6 +795,7 @@ public class CardScreen extends LinearLayout {
             preferred = progress.optString("translation", "");
         for (int t = 0; t < trs.length(); t++) {
             JSONObject tr = trs.optJSONObject(t);
+            if (tr != null && translationIndex < 0) translationIndex = t;
             if (tr != null && preferred != null
                     && preferred.equals(tr.optString("key", "")))
                 translationIndex = t;
@@ -866,6 +808,8 @@ public class CardScreen extends LinearLayout {
             final int index = t;
             TextView chip = new TextView(ctx);
             chip.setText(label);
+            chip.setMaxWidth(Theme.dp(ctx, 320));
+            chip.setContentDescription("Озвучка. " + label);
             chip.setGravity(Gravity.CENTER);
             chip.setSingleLine(true);
             chip.setEllipsize(TextUtils.TruncateAt.END);
@@ -893,6 +837,7 @@ public class CardScreen extends LinearLayout {
     private void selectTranslation(int index) {
         JSONObject tr = translationAt(index);
         if (tr == null) return;
+        if (index != translationIndex) playRequest++;
         translationIndex = index;
         LocalStore.setPreferredTranslation(getContext(), url, tr.optString("key", "0"));
         refreshChips();
@@ -907,27 +852,17 @@ public class CardScreen extends LinearLayout {
         }
     }
 
-    /** Selected chip is amber (§3.4); a focused unselected chip gets the
-     *  amber frame so focus stays visible without stealing the fill. */
     private void styleChip(TextView chip, int index, boolean focused) {
-        Context ctx = getContext();
-        boolean active = index == translationIndex;
-        Theme.applyChipText(chip, active);
-        chip.setBackground(focused && !active
-                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
-                : Theme.chipBackground(ctx, active));
-        if (focused && !active) chip.setTextColor(Theme.TEXT);
-        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
-                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+        Theme.option(chip, index == translationIndex, focused);
     }
 
-    /** Episode tiles of the selected translation: the site's verbatim
-     *  playlist titles, a ✓ on episodes started before (§3.4). */
+    /** Checkmarks mean confirmed completion for this voice, never inferred history. */
     private void buildEpisodes() {
         episodesGrid.removeAllViews();
         JSONObject tr = selectedTranslation();
         JSONArray episodes = tr == null ? null : tr.optJSONArray("episodes");
         Context ctx = getContext();
+        noTranslations.setVisibility(episodes == null || episodes.length() == 0 ? VISIBLE : GONE);
         if (episodes == null || episodes.length() == 0) {
             episodesHeading.setVisibility(GONE);
             episodesGrid.setVisibility(GONE);
@@ -938,85 +873,113 @@ public class CardScreen extends LinearLayout {
         episodesHeading.setText(episodes.length() + " " + episodesWord(episodes.length()));
         episodesHeading.setVisibility(VISIBLE);
         JSONObject progress = LocalStore.getProgress(ctx, url);
-        int watchedUpTo = 0;
-        if (progress != null
-                && tr.optString("key", "0").equals(progress.optString("translation", "")))
-            watchedUpTo = progress.optInt("episode", 0);
-        View deepTarget = null;
+        String voice = tr.optString("key", "0");
+        int current = progress != null && voice.equals(progress.optString("translation", ""))
+                ? progress.optInt("episode", 0) : 0;
+        openingEpisode = null;
         for (int e = 0; e < episodes.length(); e++) {
             JSONObject ep = episodes.optJSONObject(e);
             if (ep == null) continue;
-            String epTitle = ep.optString("title", "Серия " + (e + 1));
-            if (e + 1 <= watchedUpTo) epTitle = "✓ " + epTitle;
+            String epTitle = SeasonvarClient.str(ep, "title");
+            if (epTitle.isEmpty()) epTitle = "Серия " + (e + 1);
+            JSONObject record = PlayerProgressStore.get(ctx, PlayerProgressStore.seasonvarKey(url, voice, e + 1));
+            boolean finished = record != null ? record.optBoolean("finished")
+                    : current == e + 1 && progress.optBoolean("position_finished");
+            boolean resume = !finished && current == e + 1;
+            if (finished) epTitle = "✓  " + epTitle;
+            else if (resume) epTitle = "▶  " + epTitle;
             final int index = e;
             final JSONObject episode = ep;
             TextView tile = new TextView(ctx);
             tile.setText(epTitle);
+            tile.setTag(index);
+            tile.setContentDescription((finished ? "Просмотрено. " : resume ? "Продолжить. " : "")
+                    + "Серия " + (index + 1) + ". " + SeasonvarClient.str(ep, "title"));
             Theme.style(tile, Theme.SP_META, Theme.TEXT, false);
             tile.setGravity(Gravity.CENTER);
             tile.setMaxLines(2);
             tile.setEllipsize(TextUtils.TruncateAt.END);
-            tile.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
-                    Theme.BORDER, Theme.BORDER_DP));
-            tile.setPadding(Theme.dp(ctx, 10), Theme.dp(ctx, 6),
-                    Theme.dp(ctx, 10), Theme.dp(ctx, 6));
             tile.setFocusable(true);
-            tile.setFocusableInTouchMode(false);
             tile.setClickable(true);
+            Theme.option(tile, resume, false);
             tile.setOnFocusChangeListener((v, hasFocus) -> {
-                tile.setBackground(hasFocus
-                        ? Theme.accentBackground(ctx)
-                        : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
-                                Theme.BORDER, Theme.BORDER_DP));
-                tile.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
-                if (hasFocus) scrollToChild(tile);
+                Theme.option(tile, resume, hasFocus);
+                if (hasFocus) {
+                    lastEpisode = index;
+                    scrollToChild(tile);
+                }
+                String heading = episodes.length() + " " + episodesWord(episodes.length());
+                if (hasFocus && tile.getLayout() != null && tile.getLineCount() > 0
+                        && tile.getLayout().getEllipsisCount(tile.getLineCount() - 1) > 0)
+                    heading += "     ·     " + tile.getText();
+                episodesHeading.setText(heading);
             });
             tile.setOnClickListener(v -> playEpisode(tr, index, episode, tile));
-            if (e + 1 == deepEpisode) deepTarget = tile;
+            if (e + 1 == deepEpisode) openingEpisode = tile;
             GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
                     GridLayout.spec(e / EPISODE_COLUMNS),
-                    GridLayout.spec(e % EPISODE_COLUMNS));
-            lp.width = Theme.dp(ctx, EPISODE_W_DP);
+                    GridLayout.spec(e % EPISODE_COLUMNS, 1f));
+            lp.width = 0;
             lp.height = Theme.dp(ctx, EPISODE_H_DP);
-            if (e % EPISODE_COLUMNS > 0) lp.leftMargin = Theme.dp(ctx, 12);
-            if (e >= EPISODE_COLUMNS) lp.topMargin = Theme.dp(ctx, 12);
+            if (e % EPISODE_COLUMNS > 0) lp.leftMargin = Theme.dp(ctx, 8);
+            if (e >= EPISODE_COLUMNS) lp.topMargin = Theme.dp(ctx, 8);
             episodesGrid.addView(tile, lp);
         }
-        // Deep link (0.4.7): land focus on the requested episode once,
-        // then forget it — a later translation switch rebuilds the
-        // grid and must not yank focus back. The flag is armed here,
-        // synchronously, and cleared by render()'s post (which is
-        // queued after this one) — clearing it in this post was the
-        // 0.4.7 race fixed in 0.4.9.
-        if (deepTarget != null) {
-            deepEpisode = 0;
-            deepFocusArmed = true;
-            final View target = deepTarget;
-            post(() -> {
-                target.requestFocus();
-                scrollToChild(target);
-            });
-        } else if (deepEpisode <= 0) {
-            deepFocusArmed = false;
-        }
+        deepEpisode = 0;
     }
 
-    /** Keep the focused episode inside the right zone's viewport. */
-    /** Scroll the right column so the focused element is fully
-     *  inside the viewport (the column is taller than the screen on
-     *  long cards). 0.4.8: the platform's own mechanism
-     *  (requestChildRectangleOnScreen) replaces the hand-summed
-     *  smoothScrollTo — in 0.4.7 two mechanisms competed (the custom
-     *  scroll on episode focus, the platform's focus-scroll on top)
-     *  and the resting position could leave the translation chips
-     *  row half-clipped at the viewport top (Vol's «Невский» photo).
-     *  Every focusable in the column — actors, season chips,
-     *  translation chips, episode tiles — now goes through this one
-     *  call, and a focused element always ends up FULLY visible. */
     private void scrollToChild(View child) {
-        rightScroll.post(() -> rightScroll.requestChildRectangleOnScreen(
-                child, new android.graphics.Rect(
-                        0, 0, child.getWidth(), child.getHeight()), false));
+        child.post(() -> {
+            if (child.hasFocus()) Theme.reveal(child);
+        });
+    }
+
+    private boolean focusEpisode(int index) {
+        int count = episodesGrid.getChildCount();
+        if (count == 0) return false;
+        int target = index < 0 ? Math.max(0, continueEpisode(selectedTranslation())) : index;
+        View tile = episodesGrid.findViewWithTag(target);
+        if (tile == null) tile = episodesGrid.getChildAt(Math.min(target, count - 1));
+        if (tile.isLaidOut()) return tile.requestFocus();
+        tile.post(tile::requestFocus);
+        return true;
+    }
+
+    private boolean focusOption(List<TextView> options) {
+        for (TextView option : options) if (option.isSelected()) return option.requestFocus();
+        return !options.isEmpty() && options.get(0).requestFocus();
+    }
+
+    private boolean focusAction() {
+        if (watchButton.isShown()) return watchButton.requestFocus();
+        return aboutButton.isShown() ? aboutButton.requestFocus() : favoriteButton.requestFocus();
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN && content.isShown()) {
+            int key = event.getKeyCode();
+            boolean action = watchButton.hasFocus() || aboutButton.hasFocus();
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                if (action && focusOption(seasonChips)) return true;
+                if ((action || seasonsRow.hasFocus()) && focusOption(translationChips)) return true;
+                if (translationsRow.hasFocus()) return focusEpisode(lastEpisode);
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_UP) {
+                if (episodesGrid.hasFocus() && lastEpisode < EPISODE_COLUMNS)
+                    return focusOption(translationChips);
+                if (translationsRow.hasFocus() && focusOption(seasonChips)) return true;
+                if (seasonsRow.hasFocus() || translationsRow.hasFocus()) return focusAction();
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT && (watchButton.hasFocus()
+                    || (aboutButton.hasFocus() && !watchButton.isShown())))
+                return favoriteButton.requestFocus();
+            if (key == KeyEvent.KEYCODE_DPAD_RIGHT && (favoriteButton.hasFocus()
+                    || blacklistButton.hasFocus() || wantButton.hasFocus())) {
+                if (watchButton.isShown() || aboutButton.isShown()) return focusAction();
+                return focusOption(seasonChips) || focusOption(translationChips);
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     static String episodesWord(int n) {
@@ -1053,13 +1016,13 @@ public class CardScreen extends LinearLayout {
         if (tr == null) return;
         int cont = continueEpisode(tr);
         String label = cont >= 0
-                ? "▶ Продолжить: " + (cont + 1) + " серия"
-                : "▶ Смотреть";
-        // In-episode resume point (0.4.5): «… · с 12:34».
+                ? "▶   Продолжить · серия " + (cont + 1)
+                : "▶   Смотреть";
+        // Always show the exact saved position here.
         if (cont >= 0) {
             long pos = LocalStore.getResumePositionMs(getContext(), url,
                     tr.optString("key", "0"), cont + 1);
-            if (pos > 0) label += " · с " + PlayerActivity.formatTime(pos);
+            if (pos > 0) label += " · " + PlayerActivity.formatTime(pos);
         }
         watchButton.setText(label);
         if (episodesGrid.getVisibility() == VISIBLE)
@@ -1080,7 +1043,7 @@ public class CardScreen extends LinearLayout {
     private void toggleFavorite() {
         boolean now = LocalStore.toggleFavorite(getContext(), url, serialTitle,
                 posterUrl, pageId);
-        favoriteButton.setText(now ? "Убрать из моих сериалов" : "В мои сериалы");
+        favoriteButton.setText(now ? "✓ В моих сериалах" : "В мои сериалы");
     }
 
     /** This card as a LocalStore list entry (url/title/poster/page_id). */
@@ -1101,17 +1064,17 @@ public class CardScreen extends LinearLayout {
             wantButton.setText("Хочу посмотреть");
         } else {
             LocalStore.addToWant(getContext(), asListEntry());
-            wantButton.setText("Убрать из «Хочу посмотреть»");
+            wantButton.setText("✓ Хочу посмотреть");
         }
     }
 
     private void toggleBlacklist() {
         if (LocalStore.isBlacklisted(getContext(), url)) {
             LocalStore.removeFromBlacklist(getContext(), url);
-            blacklistButton.setText("В чёрный список");
+            blacklistButton.setText("Скрыть из списков");
         } else {
             LocalStore.addToBlacklist(getContext(), asListEntry());
-            blacklistButton.setText("Убрать из чёрного списка");
+            blacklistButton.setText("Вернуть в списки");
             host.toast("Сериал скрыт из списков");
         }
     }
@@ -1129,20 +1092,22 @@ public class CardScreen extends LinearLayout {
             host.toast("Включите модуль «Плеер» в списке модулей");
             return;
         }
+        final int request = ++playRequest;
+        final String requestedUrl = url;
         final String translationKey = tr.optString("key", "0");
         final String episodeTitle = ep.optString("title", "");
         JSONArray all = tr.optJSONArray("episodes");
         final int episodesTotal = all == null ? 0 : all.length();
         final String restoreText = source.getText().toString();
         source.setEnabled(false);
-        source.setText("…");
+        source.setText("Загрузка…");
         host.io().execute(() -> {
             String file = "";
             String playLabel = "";
             String playSub = "";
             try {
                 JSONObject resp = SeasonvarClient.get(getContext(), "play",
-                        "?url=" + URLEncoder.encode(url, "UTF-8")
+                        "?url=" + URLEncoder.encode(requestedUrl, "UTF-8")
                                 + "&translation=" + URLEncoder.encode(translationKey, "UTF-8")
                                 + "&episode=" + (index + 1));
                 JSONObject play = resp.optJSONObject("play");
@@ -1170,6 +1135,13 @@ public class CardScreen extends LinearLayout {
                     : SeasonvarClient.str(ep, "subtitle");
             host.post(() -> {
                 source.setEnabled(true);
+                // The user can change voice, episode, season or screen during
+                // the request. Never commit progress or launch a stale choice.
+                if (request != playRequest || !isAttachedToWindow()) {
+                    if (source == watchButton) updateWatchLabel();
+                    else source.setText(restoreText);
+                    return;
+                }
                 source.setText(restoreText);
                 if (resolved.isEmpty()) {
                     host.toast("Ссылка на серию не разрешилась");
@@ -1255,12 +1227,13 @@ public class CardScreen extends LinearLayout {
         Context ctx = getContext();
         TextView button = new TextView(ctx);
         button.setText(label);
-        Theme.style(button, Theme.SP_BODY, Theme.TEXT, false);
+        Theme.style(button, 15, Theme.TEXT, true);
+        button.setSingleLine(true);
+        button.setEllipsize(TextUtils.TruncateAt.END);
         button.setGravity(Gravity.CENTER);
         button.setBackground(Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
                 Theme.BORDER, Theme.BORDER_DP));
-        button.setPadding(Theme.dp(ctx, 12), Theme.dp(ctx, 8),
-                Theme.dp(ctx, 12), Theme.dp(ctx, 8));
+        button.setPadding(Theme.dp(ctx, 14), 0, Theme.dp(ctx, 14), 0);
         button.setFocusable(true);
         button.setFocusableInTouchMode(false);
         button.setClickable(true);
@@ -1270,6 +1243,7 @@ public class CardScreen extends LinearLayout {
                     : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
                             Theme.BORDER, Theme.BORDER_DP));
             button.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
+            if (hasFocus && rightScroll != null) rightScroll.scrollTo(0, 0);
         });
         button.setOnClickListener(action);
         return button;

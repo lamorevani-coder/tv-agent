@@ -25,6 +25,14 @@ public final class SeasonvarClient {
             .readTimeout(20, TimeUnit.SECONDS)
             .build();
 
+    // The play door can spend 45 s resolving a file, including the
+    // initial card request. Keep the shorter timeout for browsing.
+    private static final OkHttpClient PLAY_HTTP = HTTP.newBuilder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(50, TimeUnit.SECONDS)
+            .callTimeout(60, TimeUnit.SECONDS)
+            .build();
+
     /** String field that treats an explicit JSON null as absent.
      *  Android's org.json optString returns the literal string "null"
      *  for a JSON null value; in 0.4.3 that leaked onto the details
@@ -47,7 +55,8 @@ public final class SeasonvarClient {
         String url = base + "/agent/seasonvar/" + kind + (query == null ? "" : query);
         Request req = new Request.Builder().url(url)
                 .header("X-Device-Token", prefs.token).build();
-        try (Response resp = HTTP.newCall(req).execute()) {
+        OkHttpClient client = "play".equals(kind) ? PLAY_HTTP : HTTP;
+        try (Response resp = client.newCall(req).execute()) {
             String body = resp.body() == null ? "" : resp.body().string();
             if (!resp.isSuccessful()) throw new Exception("module_error: seasonvar_http_" + resp.code());
             JSONObject out = new JSONObject(body);

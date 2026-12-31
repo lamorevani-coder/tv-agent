@@ -45,7 +45,10 @@ public class CatalogScreen extends LinearLayout {
      *  recreates every row on each change, so a remembered View is
      *  always detached and indexOf() on it always missed (the row
      *  the empty state should refocus was never found). */
-    private int lastChangedIndex = 0;
+    private int lastChangedIndex;
+    private int lastFilter;
+    private boolean keepFilters;
+    private int pickerRequest;
 
     // Catalog filter state (mirrors the site's own filter axes).
     private String catOrigin = "all";
@@ -72,10 +75,7 @@ public class CatalogScreen extends LinearLayout {
         super(ctx);
         this.host = host;
         setOrientation(HORIZONTAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): see FocusLine's note.
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
@@ -100,6 +100,7 @@ public class CatalogScreen extends LinearLayout {
         // summary stays pinned under the scroller, always visible.
         panelScroll = new android.widget.ScrollView(ctx);
         panelScroll.setVerticalScrollBarEnabled(false);
+        panelScroll.setSmoothScrollingEnabled(false);
         panelScroll.setFocusable(false);
         panelScroll.setClipChildren(true);
         panelScroll.setClipToPadding(true);
@@ -107,14 +108,14 @@ public class CatalogScreen extends LinearLayout {
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
         LayoutParams panelLp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, 0, 1f);
-        panelLp.topMargin = Theme.dp(ctx, 12);
+        panelLp.topMargin = Theme.dp(ctx, 8);
         panelColumn.addView(panelScroll, panelLp);
         summary = new TextView(ctx);
         Theme.applyHint(summary);
         summary.setFocusable(false);
         LayoutParams summaryLp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        summaryLp.topMargin = Theme.dp(ctx, 12);
+        summaryLp.topMargin = Theme.dp(ctx, 6);
         panelColumn.addView(summary, summaryLp);
         addView(panelColumn, new LayoutParams(Theme.dp(ctx, PANEL_W_DP),
                 LayoutParams.MATCH_PARENT));
@@ -133,16 +134,16 @@ public class CatalogScreen extends LinearLayout {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
                 @Override public void onContinue(JSONObject t, JSONObject p) {
                     // «Продолжить» deep-links to the exact episode (0.4.7).
-                    if (p != null && p.optInt("episode", 0) > 0)
-                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                    if (p != null && LocalStore.nextEpisode(p) > 0)
+                        host.openSerial(t.optString("url", ""), LocalStore.nextEpisode(p),
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { loadFirstPage(); }
+                @Override public void onChanged() { grid.refreshLocal(); }
             });
             return true;
         });
-        grid.setOnExitLeftListener((tile, index) -> focusPanelRow(index / COLUMNS));
+        grid.setOnExitLeftListener((tile, index) -> focusPanelRow(lastFilter));
         grid.setOnNearBottomListener(this::loadNextPage);
         focusLine = new FocusLine(ctx);
         grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
@@ -158,6 +159,17 @@ public class CatalogScreen extends LinearLayout {
         gridLp.leftMargin = Theme.dp(ctx, 24);
         addView(gridColumn, gridLp);
 
+        grid.onHidden(() -> {
+            if (grid.getTileCount() == 0) {
+                focusLine.show(null);
+                focusPanelRow(lastFilter);
+                if (page < pages) loadNextPage();
+                else {
+                    endLabel.setText("Все найденные сериалы скрыты.");
+                    endLabel.setVisibility(VISIBLE);
+                }
+            }
+        });
         buildPanel();
         loadFirstPage();
     }
@@ -169,6 +181,17 @@ public class CatalogScreen extends LinearLayout {
 
     /** Reload page 1 with the current filters (screen re-entry). */
     public void refresh() {
+        grid.onHidden(() -> {
+            if (grid.getTileCount() == 0) {
+                focusLine.show(null);
+                focusPanelRow(lastFilter);
+                if (page < pages) loadNextPage();
+                else {
+                    endLabel.setText("Все найденные сериалы скрыты.");
+                    endLabel.setVisibility(VISIBLE);
+                }
+            }
+        });
         buildPanel();
         loadFirstPage();
     }
@@ -301,6 +324,10 @@ public class CatalogScreen extends LinearLayout {
         row.setFocusableInTouchMode(false);
         row.setClickable(true);
         row.setOnFocusChangeListener((v, hasFocus) -> {
+            if (hasFocus) {
+                lastFilter = panelRows.indexOf(row);
+                Theme.reveal(row);
+            }
             row.setBackground(hasFocus
                     ? Theme.accentBackground(ctx)
                     : Theme.cardBackground(ctx, Theme.SURFACE_RAISED,
@@ -311,21 +338,16 @@ public class CatalogScreen extends LinearLayout {
         panelRows.add(row);
         LayoutParams lp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        if (panel.getChildCount() > 0) lp.topMargin = Theme.dp(ctx, 8);
+        if (panel.getChildCount() > 0) lp.topMargin = Theme.dp(ctx, 6);
         panel.addView(row, lp);
     }
 
     private boolean focusPanelRow(int index) {
         if (panelRows.isEmpty()) return false;
         View row = panelRows.get(Math.max(0, Math.min(index, panelRows.size() - 1)));
+        if (row.isLaidOut() && row.isShown()) return row.requestFocus();
         row.post(() -> {
-            row.requestFocus();
-            // Rows below the fold are real views now (0.5.0): bring
-            // the focused one fully into the scroller's viewport.
-            if (panelScroll != null)
-                panelScroll.requestChildRectangleOnScreen(row,
-                        new android.graphics.Rect(0, 0, row.getWidth(),
-                                row.getHeight()), false);
+            if (row.isShown() && panelRows.contains(row)) row.requestFocus();
         });
         return true;
     }
@@ -336,7 +358,9 @@ public class CatalogScreen extends LinearLayout {
         // indexOf() on it can never match again (0.5.0).
         int idx = panelRows.indexOf(changedRow);
         if (idx >= 0) lastChangedIndex = idx;
-        buildPanel();      // row labels / country visibility follow state
+        keepFilters = true;
+        buildPanel();
+        focusPanelRow(lastChangedIndex);
         loadFirstPage();   // no «Показать» button (§3.2)
     }
 
@@ -360,7 +384,10 @@ public class CatalogScreen extends LinearLayout {
         final Integer genre = catGenre, year = catYear;
         final boolean fhd = catFhd, hd = catHd, subs = catSubs;
         if (!append) {
+            Theme.resetMessage(endLabel);
             summary.setText("Загрузка…");
+            grid.clearTiles();
+            focusLine.show(null);
             endLabel.setVisibility(GONE);
         }
         host.io().execute(() -> {
@@ -380,8 +407,9 @@ public class CatalogScreen extends LinearLayout {
                 if (result == null) {
                     if (!append) {
                         grid.clearTiles();
-                        summary.setText("Каталог не загрузился.");
-                        focusPanelRow(0);
+                        summary.setText("Нет соединения");
+                        endLabel.setVisibility(VISIBLE);
+                        Theme.offerRetry(endLabel, "Каталог не загрузился", this::loadFirstPage);
                     } else {
                         // Re-arm the near-bottom trigger (0.4.7, Kimi
                         // audit #2): the signal already fired for this
@@ -390,9 +418,9 @@ public class CatalogScreen extends LinearLayout {
                         // filters changed. The next focus move at the
                         // bottom retries the page — a viewer gesture,
                         // so no request loop.
+                        summary.setText("↓   Повторить загрузку страницы");
                         grid.rearmNearBottom();
                     }
-                    host.toast("SeasonVar недоступен");
                     return;
                 }
                 showPage(result, append);
@@ -433,7 +461,7 @@ public class CatalogScreen extends LinearLayout {
                 focusPanelRow(lastChangedIndex);
             } else {
                 endLabel.setVisibility(GONE);
-                grid.focusFirst();
+                if (!keepFilters) grid.focusFirst();
             }
         } else {
             int before = grid.getTileCount();
@@ -453,8 +481,8 @@ public class CatalogScreen extends LinearLayout {
                 return;
             }
         }
-        if (page >= pages && grid.getTileCount() > 0) {
-            endLabel.setText("Конец каталога");
+        if (append && grid.getTileCount() == 0 && page >= pages) {
+            endLabel.setText("По этим фильтрам нет доступных сериалов.");
             endLabel.setVisibility(VISIBLE);
         }
         enrichPage(items);
@@ -465,6 +493,7 @@ public class CatalogScreen extends LinearLayout {
      *  unknown ids are absent from the map and their tiles stay plain.
      *  A failed call changes nothing on screen. */
     private void enrichPage(JSONArray items) {
+        final int request = generation;
         if (items == null || items.length() == 0) return;
         List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
@@ -487,6 +516,7 @@ public class CatalogScreen extends LinearLayout {
             }
             final JSONObject meta = map;
             host.post(() -> {
+                if (request != generation) return;
                 Iterator<String> keys = meta.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
@@ -519,12 +549,18 @@ public class CatalogScreen extends LinearLayout {
 
     private void ensureFilters(Runnable ready) {
         if (filtersCache != null) { ready.run(); return; }
+        int request = ++pickerRequest;
+        View source = findFocus();
         host.io().execute(() -> {
             JSONObject f = null;
             try { f = SeasonvarClient.filters(getContext()).optJSONObject("filters"); }
             catch (Exception ignored) { }
             final JSONObject ff = f;
-            host.post(() -> { filtersCache = ff; ready.run(); });
+            host.post(() -> {
+                if (request != pickerRequest || !isShown() || findFocus() != source) return;
+                filtersCache = ff;
+                ready.run();
+            });
         });
     }
 
@@ -572,11 +608,23 @@ public class CatalogScreen extends LinearLayout {
      *  onExitLeft, wired above. */
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (event.getAction() == KeyEvent.ACTION_DOWN
-                && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_RIGHT
-                && panelRows.contains(findFocus())
-                && grid.restoreFocus())
-            return true;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int key = event.getKeyCode();
+            if (panelRows.contains(findFocus())) {
+                if (key == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    if (endLabel.isShown() && endLabel.isFocusable()) return endLabel.requestFocus();
+                    if (grid.restoreFocus()) keepFilters = false;
+                    return true;
+                }
+                if (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                    keepFilters = true;
+                    return focusPanelRow(panelRows.indexOf(findFocus())
+                            + (key == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1));
+                }
+            }
+            if (endLabel.hasFocus() && key == KeyEvent.KEYCODE_DPAD_LEFT)
+                return focusPanelRow(lastFilter);
+        }
         return super.dispatchKeyEvent(event);
     }
 }

@@ -51,11 +51,15 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         }
     }
 
-    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService io = Executors.newFixedThreadPool(3);
     private final Deque<Entry> stack = new ArrayDeque<>();
 
     private FrameLayout container;
     private TextView sessionView;
+    private LinearLayout header;
+    private TextView hints;
+    private boolean resumedOnce;
+    private int sessionRequest;
     /** Raw session value of the service status: guest/account/premium. */
     private String session = "guest";
     /** premium_until of the status, only when the service sent it. */
@@ -76,27 +80,9 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         root.setClipToPadding(true);
 
         // ---- header: module title left, session status right (§3.1)
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setPadding(Theme.dp(this, Theme.OVERSCAN_X_DP),
-                Theme.dp(this, Theme.OVERSCAN_Y_DP),
-                Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, 6));
-        TextView title = new TextView(this);
-        title.setText("SeasonVar — сериалы");
-        Theme.applyScreenTitle(title);
-        title.setFocusable(false);
-        header.addView(title, new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         sessionView = new TextView(this);
-        Theme.applyMeta(sessionView);
-        sessionView.setFocusable(false);
-        sessionView.setText(sessionLabel());
-        header.addView(sessionView, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
+        header = Theme.header(this, new View(this), sessionView);
         root.addView(header);
-
-        // ---- screen container
         container = new FrameLayout(this);
         container.setClipChildren(true);
         container.setClipToPadding(true);
@@ -104,21 +90,34 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         // ---- remote-hint line: never focusable, never steals focus (§3.0)
-        TextView hints = new TextView(this);
-        hints.setText("OK — открыть · Back — назад · Удержание OK — меню");
+        hints = new TextView(this);
         Theme.applyHint(hints);
-        hints.setFocusable(false);
-        hints.setPadding(Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, 6),
-                Theme.dp(this, Theme.OVERSCAN_X_DP),
-                Theme.dp(this, Theme.OVERSCAN_Y_DP));
+        hints.setSingleLine(true);
+        hints.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        hints.setPadding(Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, 7),
+                Theme.dp(this, Theme.OVERSCAN_X_DP), Theme.dp(this, Theme.OVERSCAN_Y_DP));
         root.addView(hints);
 
         setContentView(root);
 
-        // Home first; its constructor already asks for a session
-        // refresh, but the header must not depend on one screen.
         goHome();
-        refreshSession(null);
+        root.getViewTreeObserver().addOnGlobalFocusChangeListener((before, after) ->
+                updateHints(after));
+    }
+
+    private void updateHints(View focus) {
+        Entry top = stack.peek();
+        if (top == null) return;
+        String action = "OK   Выбрать";
+        if (focus instanceof TileView && top.kind != Kind.MY_UPDATES)
+            action = "OK   Открыть       Удерживать OK   Меню";
+        else if (top.kind == Kind.CARD)
+            action = "OK   Выбрать       ◀  ▶   Перейти между кнопками";
+        else if (top.kind == Kind.SEARCH)
+            action = ((SearchScreen) top.screen).hint(focus);
+        else if (top.kind == Kind.HOME && ((HomeScreen) top.screen).onHero())
+            action = "OK   Открыть       Удерживать OK   Меню";
+        hints.setText(action + (top.kind == Kind.HOME ? "       Назад   Выйти" : "       Назад   Вернуться"));
     }
 
     @Override public void onBackPressed() {
@@ -139,6 +138,10 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
      *  too. */
     @Override protected void onResume() {
         super.onResume();
+        if (!resumedOnce) {
+            resumedOnce = true; // Constructors have already requested the initial data.
+            return;
+        }
         Entry top = stack.peek();
         if (top == null) return;
         if (top.screen instanceof CardScreen)
@@ -159,7 +162,11 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
 
     @Override public ExecutorService io() { return io; }
 
-    @Override public void post(Runnable r) { runOnUiThread(r); }
+    @Override public void post(Runnable r) {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && !isFinishing()) r.run();
+        });
+    }
 
     @Override public void openSerial(String url) {
         if (url == null || url.isEmpty()) { toast("Нет ссылки на сериал"); return; }
@@ -222,9 +229,11 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     }
 
     @Override public void refreshSession(Runnable done) {
+        final int request = ++sessionRequest;
+        String oldSession = session, oldUntil = premiumUntil;
         io.execute(() -> {
-            String s = session;
-            String until = premiumUntil;
+            String s = oldSession;
+            String until = oldUntil;
             try {
                 JSONObject status = SeasonvarClient.status(this);
                 s = status.optString("session", "guest");
@@ -237,7 +246,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
             }
             final String fs = s;
             final String funtil = until;
-            runOnUiThread(() -> {
+            post(() -> {
+                if (request != sessionRequest) return;
                 session = fs;
                 premiumUntil = funtil;
                 sessionView.setText(sessionLabel());
@@ -250,7 +260,7 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     /** Cover the current screen with a new one, remembering its focus. */
     private void push(Kind kind, View screen) {
         Entry top = stack.peek();
-        if (top != null) top.lastFocus = getCurrentFocus();
+        if (top != null) top.lastFocus = container.findFocus();
         stack.push(new Entry(kind, screen));
         showTop(false);
     }
@@ -269,19 +279,22 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
     private void showTop(boolean returning) {
         Entry top = stack.peek();
         if (top == null) return;
+        header.setVisibility(top.kind == Kind.HOME ? View.GONE : View.VISIBLE);
+        sessionView.setText(sessionLabel());
         container.removeAllViews();
         container.addView(top.screen, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+        updateHints(null);
         if (returning) restoreFocus(top);
-        else top.screen.post(() -> focusEntry(top.screen));
+        // Cards choose exactly one landing (episode, season, Play or Retry)
+        // after their own data arrives. A second post here races a fast reply.
+        else if (top.kind != Kind.CARD) top.screen.post(() -> {
+            if (top == stack.peek()) focusEntry(top.screen);
+        });
     }
 
-    /** Back-return focus (§1.4): the same view that held focus when the
-     *  screen was left. «Мои сериалы» and search first re-read their
-     *  local data — their refresh() restores the remembered tile
-     *  itself; home, catalog and card come back untouched, so their
-     *  focus position and scroll survive as they were. */
+    /** Keep the existing screen and query. Only local lists need rebuilding. */
     private void restoreFocus(Entry entry) {
         View screen = entry.screen;
         if (screen instanceof CardScreen) {
@@ -292,8 +305,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
             ((MySeriesScreen) screen).refresh();
             return;
         }
-        if (screen instanceof SearchScreen) {
-            ((SearchScreen) screen).refresh();
+        if (screen instanceof HomeScreen) {
+            ((HomeScreen) screen).restore(entry.lastFocus);
             return;
         }
         if (screen instanceof MyUpdatesScreen) {
@@ -302,7 +315,8 @@ public final class SeasonvarActivity extends Activity implements ScreenHost {
         }
         final View last = entry.lastFocus;
         screen.post(() -> {
-            if (last == null || !last.requestFocus()) focusEntry(screen);
+            if (entry != stack.peek()) return;
+            if (last == null || !last.isShown() || !last.requestFocus()) focusEntry(screen);
         });
     }
 

@@ -51,6 +51,7 @@ public class MyUpdatesScreen extends LinearLayout {
     private final ScreenHost host;
     private final TextView heading;
     private final TextView status;
+    private final TextView browse;
     private final FocusGrid grid;
     private final FocusLine focusLine;
     private final List<Group> groups = new ArrayList<>();
@@ -60,11 +61,7 @@ public class MyUpdatesScreen extends LinearLayout {
         super(ctx);
         this.host = host;
         setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): no zone of this screen
-        // may paint over another zone (see FocusLine's note).
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
@@ -81,6 +78,15 @@ public class MyUpdatesScreen extends LinearLayout {
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         statusLp.topMargin = Theme.dp(ctx, 16);
         addView(status, statusLp);
+        browse = new TextView(ctx);
+        browse.setText("В каталог");
+        browse.setFocusable(true);
+        browse.setOnClickListener(v -> host.goCatalog());
+        browse.setOnFocusChangeListener((v, focused) -> Theme.option(browse, false, focused));
+        Theme.option(browse, false, false);
+        LayoutParams button = new LayoutParams(LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 40));
+        button.topMargin = Theme.dp(ctx, 18);
+        addView(browse, button);
 
         focusLine = new FocusLine(ctx);
         grid = new FocusGrid(ctx, COLUMNS);
@@ -106,6 +112,10 @@ public class MyUpdatesScreen extends LinearLayout {
 
     /** Reload the feed and re-filter locally (screen re-entry). */
     public void refresh() {
+        Theme.resetMessage(status);
+        browse.setVisibility(GONE);
+        focusLine.show(null);
+        focusLine.setVisibility(GONE);
         status.setText("Загрузка обновлений…");
         status.setVisibility(VISIBLE);
         grid.setVisibility(GONE);
@@ -124,12 +134,7 @@ public class MyUpdatesScreen extends LinearLayout {
                     groups.clear();
                     grid.clearTiles();
                     heading.setText("Мои обновления");
-                    status.setText("Обновления не загрузились. Проверьте соединение и зайдите ещё раз.");
-                    status.setVisibility(VISIBLE);
-                    // Only element on screen: focusable, so the
-                    // remote is never dead here (0.5.0).
-                    status.setFocusable(true);
-                    status.post(status::requestFocus);
+                    Theme.offerRetry(status, "Обновления не загрузились", this::refresh);
                     return;
                 }
                 status.setFocusable(false);
@@ -176,6 +181,8 @@ public class MyUpdatesScreen extends LinearLayout {
                 g.tile = new JSONObject();
                 try {
                     g.tile.put("url", url);
+                    String image = SeasonvarClient.str(item, "poster");
+                    if (!image.isEmpty()) g.tile.put("poster", image);
                     if (pid > 0) g.tile.put("page_id", pid);
                     g.tile.put("title", serialTitleFromUpdate(item.optString("title", "")));
                 } catch (Exception ignored) { }
@@ -212,18 +219,23 @@ public class MyUpdatesScreen extends LinearLayout {
             try { g.tile.put("new_count", g.count); } catch (Exception ignored) { }
             tiles.put(g.tile);
         }
+        int keep = grid.getFocusedIndex();
         grid.setTiles(tiles, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
+        grid.setFocusedIndex(keep);
         heading.setText("Мои обновления · " + groups.size());
 
         if (groups.isEmpty()) {
             grid.setVisibility(GONE);
             status.setText(!hasOwn
-                    ? "Здесь появятся обновления ваших сериалов. Добавьте сериалы в «Мои сериалы» или начните смотреть — и их новые серии будут собираться на этом экране."
+                    ? "Здесь появятся обновления сериалов, которые вы смотрите или добавили в избранное."
                     : "У ваших сериалов в сегодняшней ленте пока нет обновлений.");
             status.setVisibility(VISIBLE);
+            browse.setVisibility(VISIBLE);
+            browse.post(browse::requestFocus);
         } else {
             status.setVisibility(GONE);
             grid.setVisibility(VISIBLE);
+            focusLine.setVisibility(VISIBLE);
             grid.restoreFocus();
         }
     }

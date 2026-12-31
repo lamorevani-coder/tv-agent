@@ -39,8 +39,10 @@ public final class MediaModule implements TvModule {
         org.json.JSONArray a = args == null ? null : args.optJSONArray(key);
         if (a != null) {
             for (int i = 0; i < a.length(); i++) {
-                String s = a.optString(i, "");
-                if (!s.isEmpty()) out.add(s);
+                // All queue arrays share indices. A missing value is a hole,
+                // never a reason to shift the next episode into this slot.
+                Object value = a.opt(i);
+                out.add(value instanceof String ? (String) value : "");
             }
         }
         return out;
@@ -76,21 +78,18 @@ public final class MediaModule implements TvModule {
                 if (pStart > 0) play.putExtra("start_position_ms", pStart);
                 String pKey = args.optString("progress_key", "");
                 if (!pKey.isEmpty()) play.putExtra("progress_key", pKey);
-                // Next-episode queue (0.4.6), same optional pattern:
-                // string lists of following episodes plus next_final.
-                java.util.ArrayList<String> nUrls = stringList(args, "next_urls");
-                if (!nUrls.isEmpty()) {
-                    play.putStringArrayListExtra("next_urls", nUrls);
-                    play.putStringArrayListExtra("next_titles", stringList(args, "next_titles"));
-                    play.putStringArrayListExtra("next_keys", stringList(args, "next_keys"));
+                for (String field : new String[]{"translation_label", "subtitle"}) {
+                    Object value = args.opt(field);
+                    if (value instanceof String) play.putExtra(field, (String) value);
                 }
-                // Fresh-resolve URLs for the queue (0.4.7): parallel to
-                // next_urls/next_keys; the player GETs the entry at
-                // transition time instead of trusting a URL resolved
-                // when the current episode started (secureMark rotates).
-                java.util.ArrayList<String> nResolve = stringList(args, "next_resolve_urls");
-                if (!nResolve.isEmpty())
-                    play.putStringArrayListExtra("next_resolve_urls", nResolve);
+                // The relay sends resolve-only queues. A direct URL is optional.
+                for (String field : new String[]{"next_urls", "next_resolve_urls",
+                        "next_titles", "next_keys", "next_subtitles"}) {
+                    java.util.ArrayList<String> values = stringList(args, field);
+                    if (!values.isEmpty()) play.putStringArrayListExtra(field, values);
+                }
+                if (args.has("next_season_final"))
+                    play.putExtra("next_season_final", args.optBoolean("next_season_final", false));
                 if (args.has("next_final"))
                     play.putExtra("next_final", args.optBoolean("next_final", false));
                 app.startActivity(play);

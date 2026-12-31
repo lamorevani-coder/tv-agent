@@ -51,11 +51,7 @@ public class TopScreen extends LinearLayout {
         super(ctx);
         this.host = host;
         setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): no zone of this screen
-        // may paint over another zone (see FocusLine's note).
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
@@ -133,12 +129,12 @@ public class TopScreen extends LinearLayout {
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
                 @Override public void onContinue(JSONObject t, JSONObject p) {
-                    if (p != null && p.optInt("episode", 0) > 0)
-                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                    if (p != null && LocalStore.nextEpisode(p) > 0)
+                        host.openSerial(t.optString("url", ""), LocalStore.nextEpisode(p),
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { load(); }
+                @Override public void onChanged() { grid.refreshLocal(); }
             });
             return true;
         });
@@ -148,6 +144,14 @@ public class TopScreen extends LinearLayout {
         addView(grid, gridLp);
 
         addView(focusLine);
+        grid.onHidden(() -> {
+            if (grid.getTileCount() == 0) {
+                grid.setVisibility(GONE);
+                focusLine.setVisibility(GONE);
+                status.setVisibility(VISIBLE);
+                Theme.offerRetry(status, "Все сериалы в списке скрыты", this::load);
+            }
+        });
 
         load();
     }
@@ -189,15 +193,7 @@ public class TopScreen extends LinearLayout {
     }
 
     private void styleQualityChip(TextView chip, int index, boolean focused) {
-        Context ctx = getContext();
-        boolean active = index == qualityIndex;
-        Theme.applyChipText(chip, active);
-        chip.setBackground(focused && !active
-                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
-                : Theme.chipBackground(ctx, active));
-        if (focused && !active) chip.setTextColor(Theme.TEXT);
-        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
-                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+        Theme.option(chip, index == qualityIndex, focused);
     }
 
     private void refreshChips() {
@@ -207,21 +203,14 @@ public class TopScreen extends LinearLayout {
         }
     }
 
-    /** Selected chip is amber; a focused unselected chip gets the
-     *  amber frame (same language as the card's translation chips). */
     private void styleChip(TextView chip, int index, boolean focused) {
-        Context ctx = getContext();
-        boolean active = index == periodIndex;
-        Theme.applyChipText(chip, active);
-        chip.setBackground(focused && !active
-                ? Theme.focusBackground(ctx, Theme.SURFACE_RAISED)
-                : Theme.chipBackground(ctx, active));
-        if (focused && !active) chip.setTextColor(Theme.TEXT);
-        chip.setPadding(Theme.dp(ctx, 16), Theme.dp(ctx, 6),
-                Theme.dp(ctx, 16), Theme.dp(ctx, 6));
+        Theme.option(chip, index == periodIndex, focused);
     }
 
     private void load() {
+        Theme.resetMessage(status);
+        focusLine.show(null);
+        focusLine.setVisibility(GONE);
         status.setText("Загрузка топа…");
         status.setVisibility(VISIBLE);
         grid.setVisibility(GONE);
@@ -241,13 +230,7 @@ public class TopScreen extends LinearLayout {
                 if (gen != generation) return;
                 if (result == null) {
                     grid.clearTiles();
-                    status.setText("Топ не загрузился. Проверьте соединение и попробуйте ещё раз.");
-                    status.setVisibility(VISIBLE);
-                    // The status is the only thing on screen: keep
-                    // it focusable so the remote is never dead here
-                    // (0.5.0, Qwen wave 2 #13's reachable part).
-                    status.setFocusable(true);
-                    status.post(status::requestFocus);
+                    Theme.offerRetry(status, "Топ не загрузился", this::load);
                     return;
                 }
                 status.setFocusable(false);
@@ -255,12 +238,13 @@ public class TopScreen extends LinearLayout {
                 grid.setTiles(visible,
                         Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
                 if (grid.getTileCount() == 0) {
-                    status.setText("Сайт не отдал топ за этот период.");
+                    status.setText("За этот период пока нет сериалов. Выберите другой период.");
                     status.setVisibility(VISIBLE);
                     grid.setVisibility(GONE);
                 } else {
                     status.setVisibility(GONE);
                     grid.setVisibility(VISIBLE);
+                    focusLine.setVisibility(VISIBLE);
                     grid.focusFirst();
                     enrichTiles(visible);
                 }
@@ -279,6 +263,7 @@ public class TopScreen extends LinearLayout {
      *  title, original title, meta line, rating chips) instead of
      *  depending on cache warmth. */
     private void enrichTiles(JSONArray items) {
+        final int request = generation;
         if (items == null || items.length() == 0) return;
         List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
@@ -300,6 +285,7 @@ public class TopScreen extends LinearLayout {
             }
             final JSONObject meta = map;
             host.post(() -> {
+                if (request != generation) return;
                 Iterator<String> keys = meta.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
@@ -329,24 +315,24 @@ public class TopScreen extends LinearLayout {
             boolean onQuality = qualityChips.contains(focused);
             boolean onPeriod = periodChips.contains(focused);
             if (key == KeyEvent.KEYCODE_DPAD_UP) {
-                if (inGrid && grid.getFocusedIndex() < COLUMNS
+                if (inGrid && grid.getFocusedIndex() < grid.getColumns()
                         && !qualityChips.isEmpty()) {
                     TextView chip = qualityChips.get(qualityIndex);
-                    chip.post(chip::requestFocus);
+                    chip.requestFocus();
                     return true;
                 }
                 if (onQuality && !periodChips.isEmpty()) {
                     TextView chip = periodChips.get(periodIndex);
-                    chip.post(chip::requestFocus);
+                    chip.requestFocus();
                     return true;
                 }
             } else if (key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 if (onPeriod && !qualityChips.isEmpty()) {
                     TextView chip = qualityChips.get(qualityIndex);
-                    chip.post(chip::requestFocus);
+                    chip.requestFocus();
                     return true;
                 }
-                if (onQuality && grid.restoreFocus()) return true;
+                if (onQuality && grid.isShown() && grid.restoreFocus()) return true;
             }
         }
         return super.dispatchKeyEvent(event);

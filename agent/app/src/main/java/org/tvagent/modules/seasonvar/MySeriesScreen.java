@@ -2,6 +2,7 @@ package org.tvagent.modules.seasonvar;
 
 import android.content.Context;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -9,18 +10,23 @@ import android.widget.TextView;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/** «Мои сериалы» (DESIGN-NEW.md §3.6): the on-device favorites from
- *  LocalStore as a full-width FocusGrid of 104x156 tiles, newest first
- *  (LocalStore inserts at the head). Everything here is local — the
- *  screen works fully offline; a long-press opens TileMenu, whose
- *  «Убрать из моих сериалов» removes the tile instantly and the grid
- *  is rebuilt with focus on the neighbouring tile. */
+/** Local library, including the path back to a previously hidden show. */
 public class MySeriesScreen extends LinearLayout {
 
     private static final int COLUMNS = 7;   // §3.6
 
     private final ScreenHost host;
     private final TextView heading;
+    private final TextView emptyText;
+    private final LinearLayout tabs;
+    private int selected;
+    private static final String[] LABELS = {"Избранное", "Хочу посмотреть", "История", "Скрытые"};
+    private static final String[] EMPTY = {
+            "Откройте сериал и выберите «В мои сериалы», чтобы добавить его сюда.",
+            "Отмечайте сериалы кнопкой «Хочу посмотреть», чтобы найти их здесь.",
+            "Здесь появятся сериалы, которые вы смотрели на этом телевизоре.",
+            "Вы пока не скрыли ни одного сериала."
+    };
     private final FocusGrid grid;
     private final FocusLine focusLine;
     private final LinearLayout emptyBox;
@@ -30,18 +36,31 @@ public class MySeriesScreen extends LinearLayout {
         super(ctx);
         this.host = host;
         setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): no zone of this screen
-        // may paint over another zone (see FocusLine's note).
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
 
         heading = new TextView(ctx);
         Theme.applyScreenTitle(heading);
         heading.setFocusable(false);
-        addView(heading);
+        LinearLayout header = new LinearLayout(ctx);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(heading, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        tabs = new LinearLayout(ctx);
+        for (int i = 0; i < LABELS.length; i++) {
+            int index = i;
+            TextView tab = new TextView(ctx);
+            tab.setText(LABELS[index]);
+            tab.setFocusable(true);
+            Theme.option(tab, index == selected, false);
+            tab.setOnFocusChangeListener((v, focused) -> Theme.option(tab, index == selected, focused));
+            tab.setOnClickListener(v -> select(index));
+            LayoutParams lp = new LayoutParams(LayoutParams.WRAP_CONTENT, Theme.dp(ctx, 36));
+            lp.leftMargin = Theme.dp(ctx, 8);
+            tabs.addView(tab, lp);
+        }
+        header.addView(tabs);
+        addView(header);
 
         grid = new FocusGrid(ctx, COLUMNS);
         grid.setGapsDp(16, 16);
@@ -51,8 +70,8 @@ public class MySeriesScreen extends LinearLayout {
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
                 @Override public void onContinue(JSONObject t, JSONObject p) {
-                    if (p != null && p.optInt("episode", 0) > 0)
-                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                    if (p != null && LocalStore.nextEpisode(p) > 0)
+                        host.openSerial(t.optString("url", ""), LocalStore.nextEpisode(p),
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
@@ -72,9 +91,9 @@ public class MySeriesScreen extends LinearLayout {
         // ---- empty state (§3.6): how to add, plus the way into the catalog
         emptyBox = new LinearLayout(ctx);
         emptyBox.setOrientation(VERTICAL);
-        TextView emptyText = new TextView(ctx);
-        emptyText.setText("Здесь будут ваши сериалы. Добавить можно кнопкой "
-                + "«В мои сериалы» в карточке или долгим OK на плитке каталога.");
+        emptyText = new TextView(ctx);
+        emptyText.setGravity(Gravity.CENTER);
+        emptyBox.setGravity(Gravity.CENTER);
         Theme.applyBody(emptyText);
         emptyText.setFocusable(false);
         emptyBox.addView(emptyText, new LayoutParams(
@@ -100,17 +119,7 @@ public class MySeriesScreen extends LinearLayout {
                 Theme.dp(ctx, 180), Theme.dp(ctx, 44));
         catalogLp.topMargin = Theme.dp(ctx, 18);
         emptyBox.addView(catalogButton, catalogLp);
-        LayoutParams emptyLp = new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        emptyLp.topMargin = Theme.dp(ctx, 16);
-        addView(emptyBox, emptyLp);
-
-        TextView hint = new TextView(ctx);
-        hint.setText("OK — открыть · долгое OK — меню (убрать из моих сериалов)");
-        Theme.applyHint(hint);
-        hint.setFocusable(false);
-        addView(hint);
-
+        addView(emptyBox, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1));
         refresh();
     }
 
@@ -124,15 +133,33 @@ public class MySeriesScreen extends LinearLayout {
         refreshKeeping(grid.getFocusedIndex());
     }
 
+    private void select(int index) {
+        selected = index;
+        for (int i = 0; i < tabs.getChildCount(); i++) {
+            TextView tab = (TextView) tabs.getChildAt(i);
+            Theme.option(tab, selected == i, tab.hasFocus());
+        }
+        refreshKeeping(-1);
+    }
+
     private void refreshKeeping(int keepIndex) {
-        JSONArray mine = LocalStore.getMySeries(getContext());
+        Context ctx = getContext();
+        JSONArray mine = switch (selected) {
+            case 1 -> LocalStore.getWant(ctx);
+            case 2 -> LocalStore.getAllProgress(ctx);
+            case 3 -> LocalStore.getBlacklist(ctx);
+            default -> LocalStore.getMySeries(ctx);
+        };
+        if (selected != 3) mine = LocalStore.withoutBlacklisted(ctx, mine);
+        emptyText.setText(EMPTY[selected]);
         grid.setTiles(mine, Theme.POSTER_GRID_W_DP, Theme.POSTER_GRID_H_DP);
         heading.setText("Мои сериалы · " + grid.getTileCount());
         boolean empty = grid.getTileCount() == 0;
+        focusLine.setVisibility(empty ? GONE : VISIBLE);
         grid.setVisibility(empty ? GONE : VISIBLE);
         emptyBox.setVisibility(empty ? VISIBLE : GONE);
         if (empty) {
-            catalogButton.post(catalogButton::requestFocus);
+            tabs.getChildAt(selected).post(tabs.getChildAt(selected)::requestFocus);
         } else {
             if (keepIndex >= 0)
                 grid.setFocusedIndex(Math.min(keepIndex, grid.getTileCount() - 1));
@@ -140,11 +167,23 @@ public class MySeriesScreen extends LinearLayout {
         }
     }
 
-    /** Entry focus (§3.6): first tile, or «В каталог» when empty. */
+    /** Keep all four tabs reachable even when the current list is empty. */
     public boolean focusEntry() {
         if (grid.getTileCount() > 0) return grid.restoreFocus();
-        catalogButton.post(catalogButton::requestFocus);
+        tabs.getChildAt(selected).post(tabs.getChildAt(selected)::requestFocus);
         return true;
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            int key = event.getKeyCode();
+            if (key == KeyEvent.KEYCODE_DPAD_UP && (catalogButton.hasFocus()
+                    || grid.hasFocus() && grid.getFocusedIndex() < grid.getColumns()))
+                return tabs.getChildAt(selected).requestFocus();
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN && tabs.hasFocus())
+                return grid.restoreFocus() || catalogButton.requestFocus();
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private void openTile(JSONObject data) {

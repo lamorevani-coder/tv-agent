@@ -4,7 +4,8 @@ import android.content.Context;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
-import android.widget.GridLayout;
+import android.view.ViewGroup;
+import android.widget.ScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -24,9 +25,9 @@ import java.util.List;
  *  on TV firmware is unpredictable, the module needs it deterministic. */
 public class SearchScreen extends LinearLayout {
 
-    private static final int COLUMNS = 7;        // §3.3
+    private static final int COLUMNS = 3;        // §3.3
     private static final int KEY_DP = 44;        // §3.3
-    private static final int KEY_GAP_DP = 6;     // §3.3
+    private static final int KEY_GAP_DP = 5;     // §3.3
     private static final int QUERY_H_DP = 48;    // §3.3
 
     private static final String[][] RU_ROWS = {
@@ -46,7 +47,9 @@ public class SearchScreen extends LinearLayout {
     private final ScreenHost host;
     private final StringBuilder query = new StringBuilder();
     private final TextView queryView;
-    private final GridLayout historyRow;
+    private final LinearLayout historyRow;
+    private final ScrollView historyScroll;
+    private final TextView resultsTitle;
     private final LinearLayout keyboard;
     private final TextView status;
     private final TextView retryButton;
@@ -61,20 +64,25 @@ public class SearchScreen extends LinearLayout {
     public SearchScreen(Context ctx, ScreenHost host) {
         super(ctx);
         this.host = host;
-        setOrientation(VERTICAL);
-        setBackground(Theme.backgroundGradient());
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, Theme.OVERSCAN_Y_DP));
-        // Clipping ON at the root (0.4.8): no zone of this screen
-        // may paint over another zone (see FocusLine's note).
+        setOrientation(HORIZONTAL);
+        Theme.screenInsets(this);
         setClipChildren(true);
         setClipToPadding(true);
+
+        LinearLayout input = new LinearLayout(ctx);
+        input.setOrientation(VERTICAL);
+        addView(input, new LayoutParams(0, LayoutParams.MATCH_PARENT, 57f));
+        LinearLayout matches = new LinearLayout(ctx);
+        matches.setOrientation(VERTICAL);
+        LayoutParams right = new LayoutParams(0, LayoutParams.MATCH_PARENT, 43f);
+        right.leftMargin = Theme.dp(ctx, 22);
+        addView(matches, right);
 
         TextView heading = new TextView(ctx);
         heading.setText("Поиск");
         Theme.applyScreenTitle(heading);
         heading.setFocusable(false);
-        addView(heading);
+        input.addView(heading);
 
         // ---- query line (§3.3)
         queryView = new TextView(ctx);
@@ -84,29 +92,29 @@ public class SearchScreen extends LinearLayout {
         queryView.setPadding(Theme.dp(ctx, 16), 0, Theme.dp(ctx, 16), 0);
         queryView.setGravity(Gravity.CENTER_VERTICAL);
         queryView.setSingleLine(true);
+        queryView.setEllipsize(android.text.TextUtils.TruncateAt.START);
         queryView.setFocusable(false);
         LayoutParams queryLp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, Theme.dp(ctx, QUERY_H_DP));
         queryLp.topMargin = Theme.dp(ctx, 16);
-        addView(queryView, queryLp);
-
-        // ---- history: newest first, up to LocalStore.MAX_SEARCH_HISTORY
-        historyRow = new GridLayout(ctx);
-        historyRow.setColumnCount(4);
-        LayoutParams historyLp = new LayoutParams(
-                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
-        historyLp.topMargin = Theme.dp(ctx, 10);
-        addView(historyRow, historyLp);
-
-        // ---- own keyboard (§3.3)
+        input.addView(queryView, queryLp);
         keyboard = new LinearLayout(ctx);
         keyboard.setOrientation(VERTICAL);
-        LayoutParams kbLp = new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-        kbLp.topMargin = Theme.dp(ctx, 12);
-        addView(keyboard, kbLp);
+        LayoutParams kbLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
+        kbLp.topMargin = Theme.dp(ctx, 15);
+        input.addView(keyboard, kbLp);
+        resultsTitle = new TextView(ctx);
+        Theme.applyShelfTitle(resultsTitle);
+        resultsTitle.setPadding(Theme.dp(ctx, 8), Theme.dp(ctx, 5), 0, Theme.dp(ctx, 12));
+        matches.addView(resultsTitle);
+        historyScroll = new ScrollView(ctx);
+        historyScroll.setFocusable(false);
+        historyScroll.setSmoothScrollingEnabled(false);
+        historyRow = new LinearLayout(ctx);
+        historyRow.setOrientation(VERTICAL);
+        historyScroll.addView(historyRow);
+        matches.addView(historyScroll, new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // ---- status / retry / results
         status = new TextView(ctx);
         Theme.applyMeta(status);
         status.setFocusable(false);
@@ -114,29 +122,31 @@ public class SearchScreen extends LinearLayout {
         LayoutParams statusLp = new LayoutParams(
                 LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT);
         statusLp.topMargin = Theme.dp(ctx, 14);
-        addView(status, statusLp);
+        matches.addView(status, statusLp);
 
         retryButton = makeButton("Повторить", v -> runSearch());
         retryButton.setVisibility(GONE);
         LayoutParams retryLp = new LayoutParams(
                 LayoutParams.WRAP_CONTENT, Theme.dp(ctx, KEY_DP));
         retryLp.topMargin = Theme.dp(ctx, 10);
-        addView(retryButton, retryLp);
+        retryButton.setPadding(Theme.dp(ctx, 18), 0, Theme.dp(ctx, 18), 0);
+        matches.addView(retryButton, retryLp);
 
         grid = new FocusGrid(ctx, COLUMNS);
-        grid.setGapsDp(16, 16);
+        grid.setGapsDp(12, 14);
+        grid.setOnExitLeftListener((tile, index) -> focusKeyboard());
         grid.setOnTileClickListener((tile, data, index) -> openTile(data));
         grid.setOnTileLongClickListener((tile, data, index) -> {
             if (data == null) return false;
             TileMenu.show(getContext(), data, new TileMenu.Listener() {
                 @Override public void onOpen(JSONObject t) { openTile(t); }
                 @Override public void onContinue(JSONObject t, JSONObject p) {
-                    if (p != null && p.optInt("episode", 0) > 0)
-                        host.openSerial(t.optString("url", ""), p.optInt("episode"),
+                    if (p != null && LocalStore.nextEpisode(p) > 0)
+                        host.openSerial(t.optString("url", ""), LocalStore.nextEpisode(p),
                                 p.optString("translation", ""));
                     else openTile(t);
                 }
-                @Override public void onChanged() { runSearch(); }
+                @Override public void onChanged() { grid.refreshLocal(); }
             });
             return true;
         });
@@ -144,19 +154,21 @@ public class SearchScreen extends LinearLayout {
         grid.setOnTileFocusListener((tile, data, index) -> focusLine.show(data));
         LayoutParams gridLp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
         gridLp.topMargin = Theme.dp(ctx, 8);
-        addView(grid, gridLp);
-        addView(focusLine);
-
-        TextView hint = new TextView(ctx);
-        hint.setText("OK — ввести букву · «Найти» — поиск · долгое OK на плитке — меню");
-        Theme.applyHint(hint);
-        hint.setFocusable(false);
-        addView(hint);
-
+        matches.addView(grid, gridLp);
+        matches.addView(focusLine);
+        grid.onHidden(() -> {
+            resultsTitle.setText("Найдено   " + grid.getTileCount());
+            if (grid.getTileCount() == 0) {
+                focusLine.setVisibility(GONE);
+                status.setText("Все найденные сериалы скрыты. Вернуть их можно в разделе «Мои сериалы».");
+                status.setVisibility(VISIBLE);
+                focusKeyboard();
+            }
+        });
         buildKeyboard();
         buildHistory();
         updateQueryView();
-        post(this::focusEntry);
+
     }
 
     /** Convenience factory with the same result as the constructor. */
@@ -166,7 +178,7 @@ public class SearchScreen extends LinearLayout {
 
     /** Re-entry: history may have changed; query and results stay (§3.3). */
     public void refresh() {
-        buildHistory();
+        if (grid.getTileCount() == 0 && !searching) buildHistory();
         post(this::focusEntry);
     }
 
@@ -182,6 +194,7 @@ public class SearchScreen extends LinearLayout {
         View target = query.toString().trim().isEmpty() ? firstKey : findKey;
         if (target == null) target = findKey != null ? findKey : firstKey;
         if (target == null) return false;
+        if (target.isLaidOut()) return target.requestFocus();
         final View t = target;
         t.post(t::requestFocus);
         return true;
@@ -209,16 +222,20 @@ public class SearchScreen extends LinearLayout {
         addSpecial(special, russianLayout ? "EN" : "RU", 56, v -> {
             russianLayout = !russianLayout;
             buildKeyboard();
-            focusKeyboard();
+            specialKeys.get(0).requestFocus();
         });
         addSpecial(special, "Пробел", 140, v -> appendLetter(" "));
-        addSpecial(special, "⌫", 56, v -> backspace());
+        addSpecial(special, "⌫", 56, v -> backspace()).setContentDescription("Стереть букву");
         addSpecial(special, "Очистить", 110, v -> {
             query.setLength(0);
             updateQueryView();
         });
-        findKey = addSpecial(special, "Найти", 110, v -> runSearch());
         keyboard.addView(special, rowLp(true));
+        TextView submit = makeButton("Найти", v -> runSearch());
+        submit.setOnFocusChangeListener((v, focused) -> Theme.option(submit, true, focused));
+        Theme.option(submit, true, false);
+        findKey = submit;
+        keyboard.addView(submit, rowLp(true));
     }
 
     private TextView addSpecial(LinearLayout line, String label, int widthDp,
@@ -230,15 +247,13 @@ public class SearchScreen extends LinearLayout {
     }
 
     private LayoutParams keyLp(int widthDp, boolean gapBefore) {
-        LayoutParams lp = new LayoutParams(
-                Theme.dp(getContext(), widthDp), Theme.dp(getContext(), KEY_DP));
+        LayoutParams lp = new LayoutParams(0, LayoutParams.MATCH_PARENT, widthDp);
         if (gapBefore) lp.leftMargin = Theme.dp(getContext(), KEY_GAP_DP);
         return lp;
     }
 
     private LayoutParams rowLp(boolean gapBefore) {
-        LayoutParams lp = new LayoutParams(
-                LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+        LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f);
         if (gapBefore) lp.topMargin = Theme.dp(getContext(), KEY_GAP_DP);
         return lp;
     }
@@ -278,11 +293,14 @@ public class SearchScreen extends LinearLayout {
             chip.setPadding(Theme.dp(ctx, 14), Theme.dp(ctx, 7),
                     Theme.dp(ctx, 14), Theme.dp(ctx, 7));
             chip.setSingleLine(true);
+            chip.setGravity(Gravity.CENTER_VERTICAL);
+            chip.setEllipsize(android.text.TextUtils.TruncateAt.END);
             chip.setFocusable(true);
             chip.setFocusableInTouchMode(false);
             chip.setClickable(true);
             chip.setLongClickable(true);
             chip.setOnFocusChangeListener((v, hasFocus) -> {
+                if (hasFocus) Theme.reveal(chip);
                 chip.setBackground(hasFocus
                         ? Theme.accentBackground(ctx) : Theme.chipBackground(ctx, false));
                 chip.setTextColor(hasFocus ? Theme.ON_ACCENT : Theme.TEXT);
@@ -300,26 +318,43 @@ public class SearchScreen extends LinearLayout {
                 focusKeyboard();
                 return true;
             });
-            GridLayout.LayoutParams lp = new GridLayout.LayoutParams();
-            lp.rightMargin = Theme.dp(ctx, 10);
-            lp.bottomMargin = Theme.dp(ctx, 8);
+            LayoutParams lp = new LayoutParams(LayoutParams.MATCH_PARENT, Theme.dp(ctx, 39));
+            lp.leftMargin = Theme.dp(ctx, 8);
+            lp.bottomMargin = Theme.dp(ctx, 6);
             historyRow.addView(chip, lp);
         }
-        historyRow.setVisibility(historyRow.getChildCount() > 0 ? VISIBLE : GONE);
+        showHistory();
     }
 
-    // ------------------------------------------------------------------ query
+    private void showHistory() {
+        boolean recent = historyRow.getChildCount() != 0;
+        resultsTitle.setText(recent ? "Недавние запросы" : "Результаты");
+        historyScroll.setVisibility(recent ? VISIBLE : GONE);
+        grid.setVisibility(GONE);
+        focusLine.show(null);
+        focusLine.setVisibility(GONE);
+        retryButton.setVisibility(GONE);
+        status.setVisibility(recent ? GONE : VISIBLE);
+        status.setText("Введите название и нажмите «Найти»");
+    }
+
     private void appendLetter(String letter) {
+        if (letter.equals(" ") && (query.length() == 0 || query.charAt(query.length() - 1) == ' ')) return;
         query.append(letter);
         updateQueryView();
     }
 
     private void backspace() {
-        if (query.length() > 0) query.setLength(query.length() - 1);
+        if (query.length() > 0) query.setLength(query.offsetByCodePoints(query.length(), -1));
         updateQueryView();
     }
 
     private void updateQueryView() {
+        // Editing also invalidates a request that has not returned yet.
+        generation++;
+        searching = false;
+        grid.clearTiles();
+        showHistory();
         // Any edit clears the empty-query highlight (§3.3).
         queryView.setBackground(Theme.cardBackground(getContext(), Theme.SURFACE,
                 Theme.BORDER, Theme.BORDER_DP));
@@ -351,8 +386,12 @@ public class SearchScreen extends LinearLayout {
         searching = true;
         LocalStore.addSearchQuery(getContext(), q);
         buildHistory();
+        resultsTitle.setText("Результаты");
+        historyScroll.setVisibility(GONE);
+        grid.clearTiles();
         retryButton.setVisibility(GONE);
-        status.setText("Ищу «" + q + "»…");
+        status.setText("Идёт поиск…");
+        findKey.requestFocus();
         status.setVisibility(VISIBLE);
         final int gen = ++generation;
         host.io().execute(() -> {
@@ -366,16 +405,16 @@ public class SearchScreen extends LinearLayout {
             final JSONArray result = items;
             final boolean success = ok;
             host.post(() -> {
-                if (gen != generation) return; // a newer search won
+                if (gen != generation || !isAttachedToWindow()) return; // a newer search won
                 searching = false;
-                if (!success) {
+                if (!success || result == null) {
                     // Offline (§3.3): keyboard/history keep working, the
                     // query is preserved, «Повторить» re-runs the search.
                     grid.clearTiles();
-                    status.setText("Поиск недоступен — проверьте связь с реле.");
+                    status.setText("Не удалось загрузить результаты. Проверьте подключение.");
                     status.setVisibility(VISIBLE);
                     retryButton.setVisibility(VISIBLE);
-                    retryButton.post(retryButton::requestFocus);
+                    if (findKey.hasFocus()) retryButton.post(retryButton::requestFocus);
                     return;
                 }
                 // Blacklist (0.4.9): filtered from the data before
@@ -386,10 +425,13 @@ public class SearchScreen extends LinearLayout {
                 if (grid.getTileCount() == 0) {
                     status.setText("Ничего не нашлось по запросу «" + q + "»");
                     status.setVisibility(VISIBLE);
-                    focusKeyboard(); // back on «Найти», query kept for editing
+                    if (findKey.hasFocus()) focusKeyboard();
                 } else {
                     status.setVisibility(GONE);
-                    grid.focusFirst();
+                    resultsTitle.setText("Найдено   " + grid.getTileCount());
+                    grid.setVisibility(VISIBLE);
+                    focusLine.setVisibility(VISIBLE);
+                    if (findKey.hasFocus()) grid.focusFirst();
                     enrichResults(shown);
                 }
             });
@@ -399,6 +441,7 @@ public class SearchScreen extends LinearLayout {
     /** Background cardmeta for the shown tiles (§2.4), as in the catalog:
      *  ready meta is merged in place, unknown ids stay plain. */
     private void enrichResults(JSONArray items) {
+        final int request = generation;
         if (items == null) return;
         List<Integer> ids = new ArrayList<>();
         for (int i = 0; i < items.length(); i++) {
@@ -420,6 +463,7 @@ public class SearchScreen extends LinearLayout {
             }
             final JSONObject meta = map;
             host.post(() -> {
+                if (request != generation) return;
                 Iterator<String> keys = meta.keys();
                 while (keys.hasNext()) {
                     String key = keys.next();
@@ -445,17 +489,49 @@ public class SearchScreen extends LinearLayout {
     /** FocusGrid swallows DPAD at its edges (§1.4), so leaving the result
      *  grid upwards and entering it from the special-key row is resolved
      *  here, like the cross-zone moves on the home screen. */
-    @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
+    String hint(View focus) {
+        if (historyRow.hasFocus()) return "OK   Повторить поиск       Удерживать OK   Удалить из истории";
+        if (focus == findKey) return "OK   Найти";
+        if (focus == retryButton) return "OK   Повторить поиск";
+        return historyScroll.isShown() || grid.isShown() || retryButton.isShown()
+                ? "OK   Ввести       ▶   Перейти к списку" : "OK   Ввести";
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) {
             int key = event.getKeyCode();
-            View focused = findFocus();
-            if (key == KeyEvent.KEYCODE_DPAD_DOWN && specialKeys.contains(focused)
-                    && grid.restoreFocus())
+            if (key == KeyEvent.KEYCODE_DEL) {
+                if (!keyboard.hasFocus()) focusKeyboard();
+                backspace();
                 return true;
+            }
+            if (key == KeyEvent.KEYCODE_SEARCH || key == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE) {
+                runSearch();
+                return true;
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_LEFT && (historyRow.hasFocus() || retryButton.hasFocus()))
+                return focusKeyboard();
+            if (key == KeyEvent.KEYCODE_DPAD_RIGHT && keyboard.hasFocus()) {
+                View current = findFocus();
+                ViewGroup row = (ViewGroup) current.getParent();
+                if (current == findKey || row.getChildAt(row.getChildCount() - 1) == current) {
+                    if (grid.getVisibility() == VISIBLE && grid.restoreFocus()) return true;
+                    if (retryButton.isShown()) return retryButton.requestFocus();
+                    if (historyScroll.isShown()) return historyRow.getChildAt(0).requestFocus();
+                    return true;
+                }
+            }
+            if (key == KeyEvent.KEYCODE_DPAD_DOWN && specialKeys.contains(findFocus()))
+                return findKey.requestFocus();
             if (key == KeyEvent.KEYCODE_DPAD_UP && grid.getFocusedTile() != null
-                    && grid.getFocusedIndex() < COLUMNS && focusKeyboard())
+                    && grid.getFocusedIndex() < grid.getColumns()) return focusKeyboard();
+            int symbol = event.getUnicodeChar();
+            if (symbol > 0 && !Character.isISOControl(symbol) && !event.isCtrlPressed()
+                    && (symbol & android.view.KeyCharacterMap.COMBINING_ACCENT) == 0) {
+                if (!keyboard.hasFocus()) focusKeyboard();
+                appendLetter(new String(Character.toChars(symbol)));
                 return true;
+            }
         }
         return super.dispatchKeyEvent(event);
     }

@@ -12,39 +12,11 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.tvagent.PlayerActivity;
 
-/** Focus line (0.4.7, Kimi proposal wave 1 #1): a large summary of
- *  the currently focused tile, shown under the showcases on Home,
- *  Catalog, Search, My Series, My Updates and Top. The tile alone is
- *  a poster and two short lines; the focus line shows the full title
- *  (up to 2 lines, not cut at the tile's width), the facts the tile
- *  data already carries (year · genres · ratings · seasons) and the
- *  viewer's local context («Продолжить: 8 серия · с 12:34», «В моих
- *  сериалах») — composed ONLY from the already-loaded tile JSON and
- *  LocalStore, never from a new request. Updates coalesce over
- *  120 ms so fast DPAD scrolling does not repaint the bar per tile.
- *
- *  A screen may pass an explicit context string (My Updates: «3 новых
- *  серии · последняя: 8 серия»); it replaces the LocalStore context.
- *
- *  Fixed zone (0.4.8): in 0.4.7 the bar's height was content-driven
- *  (three wrap-content TextViews whose line counts change with the
- *  focused tile) and every screen root had clipping off, so on the
- *  live TV the bar's text painted OVER the next shelf row / shelf
- *  heading instead of sitting in a reserved zone (Vol's photos of
- *  Home and Top). The bar now has a FIXED height — room for a 2-line
- *  title, the meta line and the context line is reserved whether or
- *  not the current tile fills them — an opaque background in the
- *  screen gradient's bottom colour, and a divider on top: its zone
- *  is its own at every focus position, and a focus change can no
- *  longer move any sibling's layout by a single pixel. */
+/** Stable two-line summary with a separate, optional local viewing status. */
 public class FocusLine extends LinearLayout {
-
-    /** Reserved height: padding 10 + divider 1 + title (2 lines at
-     *  22sp ≈ 27dp) 54 + meta margin 3 + meta line (14sp ≈ 17) +
-     *  context margin 2 + context line 17 + padding 4. */
-    public static final int FIXED_HEIGHT_DP = 108;
-    private static final int TITLE_H_DP = 54;
-    private static final int LINE_H_DP = 17;
+    public static final int FIXED_HEIGHT_DP = 74;
+    private static final int TITLE_H_DP = 25;
+    private static final int LINE_H_DP = 18;
 
     private final TextView titleView;
     private final TextView metaView;
@@ -59,9 +31,7 @@ public class FocusLine extends LinearLayout {
         setBackgroundColor(Theme.BG_DEEP);
         setClipChildren(true);
         setClipToPadding(true);
-        setPadding(Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 10),
-                Theme.dp(ctx, Theme.OVERSCAN_X_DP), Theme.dp(ctx, 4));
-
+        setPadding(Theme.dp(ctx, 8), 0, Theme.dp(ctx, 8), 0);
         View divider = new View(ctx);
         divider.setBackgroundColor(Theme.BORDER);
         divider.setFocusable(false);
@@ -69,8 +39,9 @@ public class FocusLine extends LinearLayout {
                 Math.max(1, Theme.dp(ctx, 1))));
 
         titleView = new TextView(ctx);
-        Theme.style(titleView, 22, Theme.TEXT, true);
-        titleView.setMaxLines(2);
+        Theme.style(titleView, 19, Theme.TEXT, true);
+        titleView.setSingleLine(true);
+        titleView.setGravity(android.view.Gravity.BOTTOM);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
         titleView.setFocusable(false);
         addView(titleView, new LayoutParams(
@@ -115,10 +86,19 @@ public class FocusLine extends LinearLayout {
     /** Show this tile with an explicit context line (may be null). */
     public void show(JSONObject tile, String contextOverride) {
         if (pending != null) ui.removeCallbacks(pending);
+        if (tile == null) {
+            render(null, null);
+            return;
+        }
         final JSONObject t = tile;
         final String c = contextOverride;
         pending = () -> render(t, c);
         ui.postDelayed(pending, 120);
+    }
+
+    @Override protected void onDetachedFromWindow() {
+        if (pending != null) ui.removeCallbacks(pending);
+        super.onDetachedFromWindow();
     }
 
     private void render(JSONObject tile, String contextOverride) {
@@ -133,6 +113,7 @@ public class FocusLine extends LinearLayout {
 
         StringBuilder meta = new StringBuilder();
         appendPart(meta, yearString(tile));
+        appendPart(meta, SeasonvarClient.str(tile, "country"));
         appendPart(meta, genresString(tile.opt("genres")));
         // «Скоро на сайте» tiles carry the site's own date line
         // instead of year/genres (0.4.9).
@@ -143,7 +124,12 @@ public class FocusLine extends LinearLayout {
         appendPart(meta, im);
         int seasons = tile.optInt("seasons", 0);
         if (seasons > 0) appendPart(meta, seasons + " " + TileView.seasonsWord(seasons));
+        appendPart(meta, SeasonvarClient.str(tile, "studio"));
+        if (tile.optBoolean("subs") || !SeasonvarClient.str(tile, "subtitle").isEmpty())
+            appendPart(meta, "Субтитры");
+        appendPart(meta, SeasonvarClient.str(tile, "title_en"));
         metaView.setText(meta.toString());
+        metaView.setVisibility(meta.length() == 0 ? GONE : VISIBLE);
 
         contextView.setText(contextOverride != null
                 ? contextOverride : localContext(ctx, tile));
@@ -156,8 +142,9 @@ public class FocusLine extends LinearLayout {
         if (url.isEmpty()) return "";
         StringBuilder sb = new StringBuilder();
         JSONObject p = LocalStore.getProgress(ctx, url);
-        if (p != null && p.optInt("episode", 0) > 0) {
-            sb.append("Продолжить: ").append(p.optInt("episode")).append(" серия");
+        int episode = LocalStore.nextEpisode(p);
+        if (episode > 0) {
+            sb.append("Продолжить с серии ").append(episode);
             long pos = p.optBoolean("position_finished", false)
                     ? 0 : p.optLong("position_ms", 0);
             if (pos > 0) sb.append(" · с ").append(PlayerActivity.formatTime(pos));

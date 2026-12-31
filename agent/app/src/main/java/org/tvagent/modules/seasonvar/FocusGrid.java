@@ -58,6 +58,7 @@ public class FocusGrid extends ScrollView {
     private final GridLayout grid;
     private final List<TileView> tiles = new ArrayList<>();
     private int columns;
+    private int maxColumns;
     private int tileWdp = TileView.DEFAULT_POSTER_W_DP;
     private int tileHdp = TileView.DEFAULT_POSTER_H_DP;
     private int gapXdp = 12;
@@ -71,6 +72,7 @@ public class FocusGrid extends ScrollView {
     private OnExitLeftListener exitLeftListener;
     private OnNearBottomListener nearBottomListener;
     private OnTileFocusListener focusListener;
+    private Runnable onHidden;
 
     public FocusGrid(Context ctx) {
         this(ctx, DEFAULT_COLUMNS);
@@ -82,8 +84,9 @@ public class FocusGrid extends ScrollView {
 
     public FocusGrid(Context ctx, int columns) {
         super(ctx);
-        this.columns = Math.max(1, columns);
+        this.columns = maxColumns = Math.max(1, columns);
         setFillViewport(true);
+        setSmoothScrollingEnabled(false);
         setVerticalScrollBarEnabled(false);
         // The viewport clips its content (0.4.4): in 0.4.3 clipping was
         // off here, so scrolled tiles painted outside the grid's own
@@ -112,13 +115,30 @@ public class FocusGrid extends ScrollView {
 
     /** Relayout with a new column count; tile data and focus memory stay. */
     public void setColumns(int value) {
-        int next = Math.max(1, value);
+        maxColumns = Math.max(1, value);
+        layoutColumns(maxColumns);
+    }
+
+    @Override protected void onMeasure(int widthSpec, int heightSpec) {
+        // An unbounded grid is a single horizontal shelf. Bounded grids must fit
+        // inside their own pane, including the focus margins and every gap.
+        int next = maxColumns;
+        if (MeasureSpec.getMode(widthSpec) != MeasureSpec.UNSPECIFIED) {
+            int gap = Theme.dp(getContext(), gapXdp);
+            int room = MeasureSpec.getSize(widthSpec) - grid.getPaddingLeft() - grid.getPaddingRight();
+            next = Math.min(next, Math.max(1, (room + gap) / (Theme.dp(getContext(), tileWdp) + gap)));
+        }
+        layoutColumns(next);
+        super.onMeasure(widthSpec, heightSpec);
+    }
+
+    private void layoutColumns(int next) {
         if (next == columns) return;
+        // GridLayout checks existing column spans on every count change.
+        grid.setColumnCount(GridLayout.UNDEFINED);
         columns = next;
+        for (int i = 0; i < tiles.size(); i++) tiles.get(i).setLayoutParams(cellParams(i));
         grid.setColumnCount(columns);
-        for (int i = 0; i < tiles.size(); i++)
-            tiles.get(i).setLayoutParams(cellParams(i));
-        grid.requestLayout();
     }
 
     public void setGapsDp(int gapX, int gapY) {
@@ -186,6 +206,8 @@ public class FocusGrid extends ScrollView {
         for (TileView t : tiles) {
             if (t.getPageId() == pageId) {
                 t.enrich(meta);
+                if (t.hasFocus() && focusListener != null)
+                    focusListener.onTileFocus(t, t.getTile(), tiles.indexOf(t));
                 return true;
             }
         }
@@ -207,8 +229,36 @@ public class FocusGrid extends ScrollView {
                 : Math.max(0, Math.min(index, tiles.size() - 1));
     }
 
-    /** Put focus back on the remembered tile (first tile if none) and
-     *  scroll it into view. @return true if a tile took focus. */
+    /** Screens showing remote lists use this for menu changes and card returns.
+     *  Do not repeat a search or throw away the pages already loaded. */
+    void onHidden(Runnable onHidden) {
+        this.onHidden = onHidden;
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (onHidden != null) refreshLocal();
+    }
+
+    void refreshLocal() {
+        if (tiles.isEmpty()) return;
+        JSONArray items = new JSONArray();
+        for (TileView tile : tiles) items.put(tile.getTile());
+        JSONArray remaining = LocalStore.withoutBlacklisted(getContext(), items);
+        if (remaining.length() == items.length()) {
+            TileView current = getFocusedTile();
+            if (current != null && focusListener != null)
+                focusListener.onTileFocus(current, current.getTile(), focusedIndex);
+            return;
+        }
+        int keep = focusedIndex;
+        setTiles(remaining, tileWdp, tileHdp);
+        setFocusedIndex(keep);
+        if (onHidden != null) onHidden.run();
+        restoreFocus();
+    }
+
+    /** Return to the remembered cell, or to the first one for a new list. */
     public boolean restoreFocus() {
         if (tiles.isEmpty()) return false;
         int target = focusedIndex >= 0 ? Math.min(focusedIndex, tiles.size() - 1) : 0;
@@ -224,9 +274,9 @@ public class FocusGrid extends ScrollView {
         if (index < 0 || index >= tiles.size()) return false;
         final TileView tile = tiles.get(index);
         // Post: right after setTiles the grid may not be laid out yet.
+        if (tile.isLaidOut() && tile.isShown()) return tile.requestFocus();
         tile.post(() -> {
-            tile.requestFocus();
-            scrollToTile(tile);
+            if (tile.isShown() && tiles.contains(tile)) tile.requestFocus();
         });
         return true;
     }
@@ -345,13 +395,12 @@ public class FocusGrid extends ScrollView {
     }
 
     private void scrollToTile(TileView tile) {
-        int y = tile.getTop() - Theme.dp(getContext(), 12);
-        if (y < 0) y = 0;
-        // Keep the whole tile visible when it is taller than the rest below.
-        int bottom = tile.getBottom() + Theme.dp(getContext(), 12);
-        if (bottom - getScrollY() > getHeight() && getHeight() > 0)
-            y = Math.max(y, bottom - getHeight());
-        smoothScrollTo(0, y);
+        int pad = Theme.dp(getContext(), 6);
+        if (getHeight() <= 0 || tile.getHeight() == 0) return;
+        int top = tile.getTop() - pad;
+        int bottom = tile.getBottom() + pad;
+        if (top < getScrollY()) scrollTo(0, top);
+        else if (bottom > getScrollY() + getHeight()) scrollTo(0, bottom - getHeight());
     }
 
     private GridLayout.LayoutParams cellParams(int index) {

@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.tvagent.PlayerProgressStore;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -241,6 +242,15 @@ public final class LocalStore {
         return readArray(store(ctx), KEY_PROGRESS);
     }
 
+    /** One-based resume target for shortcuts. Zero means no known next episode. */
+    static int nextEpisode(JSONObject progress) {
+        if (progress == null) return 0;
+        int episode = progress.optInt("episode", 0);
+        if (episode <= 0) return 0;
+        if (!progress.optBoolean("position_finished", false)) return episode;
+        return episode < progress.optInt("episodes_total", 0) ? episode + 1 : 0;
+    }
+
     public static synchronized JSONObject getProgress(Context ctx, String url) {
         if (url == null || url.isEmpty()) return null;
         JSONArray all = getAllProgress(ctx);
@@ -275,7 +285,14 @@ public final class LocalStore {
             // stored page_id, poster, episodes_total and resume
             // position of the existing record at the very moment a
             // relay play started the episode.
-            JSONObject old = getProgress(ctx, url);
+            // Tolerant reads are for display. A failed parse during a write
+            // must not be mistaken for an empty history and move last_*.
+            JSONArray all = new JSONArray(store(ctx).getString(KEY_PROGRESS, "[]"));
+            JSONObject old = null;
+            for (int i = 0; i < all.length(); i++) {
+                JSONObject it = all.getJSONObject(i);
+                if (url.equals(it.getString("url"))) old = it;
+            }
             JSONObject entry = new JSONObject()
                     .put("url", url)
                     .put("title", title == null ? "" : title)
@@ -310,7 +327,6 @@ public final class LocalStore {
                             old.optBoolean("position_finished", false));
             }
             next.put(entry);
-            JSONArray all = getAllProgress(ctx);
             for (int i = 0; i < all.length() && next.length() < MAX_PROGRESS; i++) {
                 JSONObject it = all.optJSONObject(i);
                 if (it != null && !url.equals(it.optString("url"))) next.put(it);
@@ -320,9 +336,10 @@ public final class LocalStore {
         // One edit, only for a fully built array (0.5.0, Qwen
         // audit #1): before this, a mid-build failure still wrote
         // the partial list AND moved the last_* resume keys.
-        if (built)
+        String encoded = built ? next.toString() : null;
+        if (encoded != null)
             store(ctx).edit()
-                    .putString(KEY_PROGRESS, next.toString())
+                    .putString(KEY_PROGRESS, encoded)
                     .putString("last_url", url)
                     .putString("last_title", title == null ? "" : title)
                     .putString("last_episode_title", episodeTitle == null ? "" : episodeTitle)
@@ -331,44 +348,83 @@ public final class LocalStore {
                     .apply();
     }
 
-    /** Fold a player-reported position into the progress record
-     *  (0.4.5). Applies only when the record's translation and episode
-     *  match the played one — a late record for another episode must
-     *  not move this serial's resume point. A finished play stores
-     *  position 0 with position_finished=true, so the next start of
-     *  the same episode begins at 0 and «Продолжить» can step to the
-     *  next episode. */
+    /** Merge only a matching position or a confirmed continuation of
+     *  that exact queue. SharedPreferences iteration order is unspecified.
+     *  Never mark another voice or an unapplied record as folded. */
+    static synchronized void foldPlayerProgress(Context ctx, String url) {
+        JSONObject current = getProgress(ctx, url);
+        if (current == null) return;
+        String voice = current.optString("translation", "0");
+        int from = current.optInt("episode", 0);
+        String root = PlayerProgressStore.seasonvarKey(url, voice, from);
+        String prefix = "sv|" + url + "|" + voice + "|";
+        long newest = current.optLong("updated_at", 0);
+        int episode = from;
+        String selected = null;
+        JSONObject best = null;
+        for (String key : PlayerProgressStore.keysWithPrefix(ctx, prefix)) {
+            JSONObject rec = PlayerProgressStore.get(ctx, key);
+            if (!PlayerProgressStore.foldNeeded(rec)) continue;
+            int number;
+            try { number = Integer.parseInt(key.substring(prefix.length())); }
+            catch (NumberFormatException ignored) { continue; }
+            if (!root.equals(key) && (number <= from || !root.equals(rec.optString("queue_root"))))
+                continue;
+            long time = rec.optLong("updated_at", 0);
+            if (time < newest || (time == newest && number < episode)) continue;
+            newest = time;
+            selected = key;
+            episode = number;
+            best = rec;
+        }
+        if (best == null) return;
+        String label = best.optString("queue_title", "");
+        String show = current.optString("title", "") + " — ";
+        if (label.startsWith(show)) label = label.substring(show.length());
+        if (applyPosition(ctx, url, voice, from, episode, label, best.optLong("position_ms"),
+                best.optLong("duration_ms"), best.optBoolean("finished")))
+            PlayerProgressStore.markFolded(ctx, selected);
+    }
+
+    /** A bare update never moves the current episode or changes voice. */
     public static synchronized void updatePosition(Context ctx, String url,
                                                    String translation, int episode,
                                                    long positionMs, long durationMs,
                                                    boolean finished) {
-        if (url == null || url.isEmpty()) return;
-        String tr = translation == null ? "0" : translation;
+        applyPosition(ctx, url, translation == null ? "0" : translation, episode, episode,
+                "", positionMs, durationMs, finished);
+    }
+
+    private static boolean applyPosition(Context ctx, String url, String tr, int from,
+                                         int episode, String label, long positionMs,
+                                         long durationMs, boolean finished) {
+        if (url == null || url.isEmpty()) return false;
+        SharedPreferences prefs = store(ctx);
         JSONArray all = getAllProgress(ctx);
-        JSONArray next = new JSONArray();
-        boolean applied = false;
-        boolean built = false;
         try {
             for (int i = 0; i < all.length(); i++) {
                 JSONObject it = all.optJSONObject(i);
-                if (it == null) continue;
-                if (!applied && url.equals(it.optString("url"))
-                        && tr.equals(it.optString("translation", ""))
-                        && episode == it.optInt("episode", 0)) {
-                    it.put("position_ms", finished ? 0 : Math.max(0, positionMs));
-                    if (durationMs > 0) it.put("duration_ms", durationMs);
-                    it.put("position_finished", finished);
-                    it.put("updated_at", System.currentTimeMillis());
-                    applied = true;
+                if (it == null || !url.equals(it.optString("url"))
+                        || !tr.equals(it.optString("translation", ""))
+                        || from != it.optInt("episode", 0)) continue;
+                SharedPreferences.Editor edit = prefs.edit();
+                if (from != episode) {
+                    it.put("episode", episode).put("episode_title", label);
+                    it.remove("duration_ms");
+                    if (url.equals(prefs.getString("last_url", "")))
+                        edit.putInt("last_episode", episode).putString("last_episode_title", label);
                 }
-                next.put(it);
+                it.put("position_ms", finished ? 0 : Math.max(0, positionMs));
+                if (durationMs > 0) it.put("duration_ms", durationMs);
+                it.put("position_finished", finished);
+                it.put("updated_at", System.currentTimeMillis());
+                String encoded = all.toString();
+                if (encoded == null) return false;
+                edit.putString(KEY_PROGRESS, encoded).apply();
+                return true;
             }
-            built = true;
         } catch (Exception ignored) { }
-        // Same rule as the other writers (0.5.0, Qwen audit #1):
-        // a half-copied list is never published.
-        if (applied && built)
-            store(ctx).edit().putString(KEY_PROGRESS, next.toString()).apply();
+        return false;
     }
 
     /** Saved in-episode resume position for exactly this

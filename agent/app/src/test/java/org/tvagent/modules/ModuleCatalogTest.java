@@ -44,7 +44,7 @@ public class ModuleCatalogTest {
 
     @Before public void reset() {
         resetProcess();
-        for (String file : new String[]{"module_catalog_v1","module_home","module_media"})
+        for (String file : new String[]{"module_catalog_v1","module_home","module_media","module_seasonvar"})
             ctx.getSharedPreferences(file, Context.MODE_PRIVATE).edit().clear().commit();
         Prefs.save(ctx, URL, "test", "TV", "dummy");
     }
@@ -153,11 +153,15 @@ public class ModuleCatalogTest {
     }
 
     @Test public void relayCannotActivateModulesOrBypassDisabledPlayer() throws Exception {
-        for (String action : new String[]{"home.enable","home.show","media.enable","media.play"}) {
+        for (String action : new String[]{"home.enable","home.show","media.enable","media.play",
+                "seasonvar.enable","seasonvar.play"}) {
             assertThrows(Exception.class, () -> ModuleRegistry.remote(ctx,action,new JSONObject().put("url","test")));
         }
         assertNull(Shadows.shadowOf(ctx).getNextStartedActivity());
-        assertEquals(2,ModuleRegistry.describe().length());
+        JSONArray modules = ModuleRegistry.describe();
+        assertEquals(3,modules.length());
+        assertEquals("seasonvar",modules.getJSONObject(2).getString("id"));
+        assertFalse(modules.getJSONObject(2).getBoolean("enabled"));
         ModuleRegistry.handle(ctx, "media.enable", new JSONObject());
         assertTrue(ModuleRegistry.remote(ctx,"media.play", new JSONObject().put("url","https://example.test/a"))
                 .getBoolean("playing"));
@@ -184,9 +188,11 @@ public class ModuleCatalogTest {
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             View root = a.findViewById(android.R.id.content);
             LinearLayout list = ReflectionHelpers.getField(a,"list");
-            assertEquals(3,list.getChildCount());
+            assertEquals(4,list.getChildCount());
             assertEquals("home",root.findFocus().getTag());
             key(a, KeyEvent.KEYCODE_DPAD_DOWN);
+            key(a, KeyEvent.KEYCODE_DPAD_DOWN);
+            assertEquals("seasonvar",root.findFocus().getTag());
             key(a, KeyEvent.KEYCODE_DPAD_DOWN);
             assertEquals(ID,root.findFocus().getTag());
             key(a, KeyEvent.KEYCODE_DPAD_CENTER);
